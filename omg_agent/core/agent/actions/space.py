@@ -20,14 +20,17 @@ class ActionType(str, Enum):
 
     # Touch actions
     CLICK = "CLICK"
-    DOUBLE_TAP = "DOUBLE_TAP"
+    DOUBLE_TAP = "DOUBLE_TAP"  # Also used for Double Click on Desktop
     LONG_PRESS = "LONG_PRESS"
+    RIGHT_CLICK = "RIGHT_CLICK" # Desktop specific
 
     # Gesture actions
-    SWIPE = "SWIPE"
+    SWIPE = "SWIPE" # Maps to Drag on Desktop
+    SCROLL = "SCROLL" # Desktop specific
 
     # Input actions
     TYPE = "TYPE"
+    KEY_PRESS = "KEY_PRESS" # Desktop shortcut
 
     # Navigation actions
     BACK = "BACK"
@@ -186,6 +189,9 @@ class ActionSpace:
         ActionType.ABORT: [],  # optional: reason
         ActionType.TAKE_OVER: [],  # optional: message
         ActionType.NOTE: ["value"],
+        ActionType.KEY_PRESS: ["key_code"],
+        ActionType.RIGHT_CLICK: ["point"],
+        ActionType.SCROLL: [], # dx, dy
     }
 
     # Optional parameters for each action type
@@ -197,6 +203,8 @@ class ActionSpace:
         ActionType.COMPLETE: ["return", "status"],
         ActionType.ABORT: ["value", "reason"],
         ActionType.TAKE_OVER: ["message"],
+        ActionType.KEY_PRESS: ["modifiers"],
+        ActionType.SCROLL: ["dx", "dy"],
     }
 
     @classmethod

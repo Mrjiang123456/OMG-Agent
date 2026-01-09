@@ -58,6 +58,14 @@ class ActionParser:
         "Wait": ActionType.WAIT,
         "Interact": ActionType.INFO,
         "Call_API": ActionType.NOTE,
+        # Desktop extensions
+        "Click": ActionType.CLICK,
+        "Right Click": ActionType.RIGHT_CLICK,
+        "Double Click": ActionType.DOUBLE_TAP,
+        "Drag": ActionType.SWIPE,
+        "Scroll": ActionType.SCROLL,
+        "Key Press": ActionType.KEY_PRESS,
+        "KeyPress": ActionType.KEY_PRESS,
     }
 
     # Legacy function-call style (non-official, kept for robustness / backward compatibility)

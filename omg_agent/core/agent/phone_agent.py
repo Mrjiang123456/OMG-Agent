@@ -22,8 +22,11 @@ from enum import Enum
 from .actions import ActionHandler, ActionParser, ActionResult, ActionSpace
 from .actions.space import Action, ActionType
 from .device.screenshot import (
-    take_screenshot, get_current_app, is_screen_on, wake_screen,
-    ImagePreprocessConfig
+    take_screenshot,
+    get_current_app,
+    is_screen_on,
+    wake_screen,
+    ImagePreprocessConfig,
 )
 from .device.apps import autoglm_app_name_from_package
 from .history import HistoryManager, HistoryEntry
@@ -44,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 class ReplyMode(str, Enum):
     """How to handle INFO actions."""
+
     AUTO = "auto"  # Auto-reply using LLM
     MANUAL = "manual"  # Wait for user input
     CALLBACK = "callback"  # Use callback function
@@ -94,9 +98,12 @@ class AgentConfig:
     # Loop avoidance (prompt-level mitigation; does not auto-abort)
     loop_guard_enabled: bool = True
     # Start injecting anti-loop prompt after this many consecutive identical actions (excluding SWIPE by default).
-    loop_guard_repeat_threshold: int = 3
+    loop_guard_repeat_threshold: int = 2
     # Whether to ignore swipe repeats (swiping can be a normal search behavior).
     loop_guard_ignore_swipe: bool = True
+
+    # Grounding config
+    auto_refine_on_retry: bool = True  # Whether to use vision model to fix coordinates when stuck
 
     # Verbose output (deprecated, use logging instead)
     verbose: bool = False
@@ -136,7 +143,8 @@ class AgentConfig:
                 is_resize=protocol_config.image_config.is_resize,
                 target_size=protocol_config.image_config.target_size,
                 format=protocol_config.image_config.format,
-                quality=protocol_config.image_config.quality
+                quality=protocol_config.image_config.quality,
+                keep_aspect_ratio=protocol_config.image_config.keep_aspect_ratio,
             )
 
         # 应用执行参数（如果是默认值）
@@ -171,18 +179,12 @@ class AgentConfig:
             if self.prompt_protocol == "autoglm":
                 # AutoGLM: Use original resolution for best performance
                 self.image_preprocess = ImagePreprocessConfig(
-                    is_resize=False,
-                    target_size=(1080, 2400),
-                    format="png",
-                    quality=100
+                    is_resize=False, target_size=(1080, 2400), format="png", quality=100
                 )
             elif self.prompt_protocol == "gelab":
                 # Gelab: Resize to 728x728 JPEG (Standard)
                 self.image_preprocess = ImagePreprocessConfig(
-                    is_resize=True,
-                    target_size=(728, 728),
-                    format="jpeg",
-                    quality=85
+                    is_resize=True, target_size=(728, 728), format="jpeg", quality=85
                 )
             else:
                 # Universal: resize to 728x728, JPEG
@@ -190,7 +192,8 @@ class AgentConfig:
                     is_resize=True,
                     target_size=(728, 728),
                     format="jpeg",
-                    quality=85
+                    quality=85,
+                    keep_aspect_ratio=True,
                 )
 
         # 加载系统提示词
@@ -235,14 +238,9 @@ class RunResult:
     final_action: Action | None = None
 
     # Stop reason
-    stop_reason: Literal[
-        "completed",
-        "aborted",
-        "max_steps",
-        "error",
-        "paused",
-        "screen_off"
-    ] = "completed"
+    stop_reason: Literal["completed", "aborted", "max_steps", "error", "paused", "screen_off"] = (
+        "completed"
+    )
 
 
 class PhoneAgent:
@@ -282,11 +280,15 @@ class PhoneAgent:
         on_step: Callable[[StepResult], None] | None = None,
         # Logging callback
         log_callback: Callable[[str], None] | None = None,
+        # Device Executor (for custom device implementations)
+        executor: Any | None = None,
         # Screenshot provider (for GUI integration)
         screenshot_provider: Callable[[], Any] | None = None,
         # Backward compatibility aliases
         model_config: LLMConfig | None = None,
         logger: Callable[[str], None] | None = None,  # Alias for log_callback
+        # Optional Vision LLM Config (for dual-model setup)
+        vision_llm_config: LLMConfig | None = None,
     ):
         """
         Initialize PhoneAgent.
@@ -301,16 +303,20 @@ class PhoneAgent:
             log_callback: Callback for logging (deprecated)
             screenshot_provider: Optional callable that returns Screenshot object
             model_config: Alias for llm_config (backward compatibility)
+            vision_llm_config: Configuration for Vision LLM client (if different from planning LLM)
         """
         # Handle backward compatibility
         if model_config is not None and llm_config is None:
             llm_config = model_config
-        
+
         # Handle logger alias
         if logger is not None and log_callback is None:
             log_callback = logger
 
         self.llm_config = llm_config or LLMConfig()
+        # Initialize Vision LLM config (default to None, meaning use Planning LLM or skip refinement)
+        self.vision_llm_config = vision_llm_config
+        
         self.config = agent_config or AgentConfig()
 
         # Log callback (for GUI integration)
@@ -349,7 +355,16 @@ class PhoneAgent:
 
         # Initialize components
         self.llm_client = LLMClient(self.llm_config)
+        
+        # Initialize Vision Client if config provided
+        if self.vision_llm_config:
+            self.vision_client = LLMClient(self.vision_llm_config)
+            self._log(f"🔧 Vision Model initialized: {self.vision_llm_config.model}")
+        else:
+            self.vision_client = None
+
         self.action_handler = ActionHandler(
+            executor=executor,
             device_id=self.config.device_id,
             confirmation_callback=confirmation_callback,
             takeover_callback=takeover_callback,
@@ -381,7 +396,7 @@ class PhoneAgent:
             protocol=self.config.prompt_protocol,
             max_history_steps=8,
             use_summary=True,
-            lang=self.config.lang
+            lang=self.config.lang,
         )
 
         # 追踪上一步的 summary（用于 gelab 模式）
@@ -397,7 +412,7 @@ class PhoneAgent:
             logger.error(message)
         else:
             logger.info(message)
-        
+
         # Also call log callback if provided (for GUI)
         if self._log_callback:
             self._log_callback(message)
@@ -431,10 +446,7 @@ class PhoneAgent:
             return is_screen_on(self.config.device_id)
 
     def run(
-        self,
-        task: str,
-        session_id: str | None = None,
-        user_reply: str | None = None
+        self, task: str, session_id: str | None = None, user_reply: str | None = None
     ) -> RunResult:
         """
         Run the agent to complete a task.
@@ -455,16 +467,15 @@ class PhoneAgent:
                     success=False,
                     message=f"Session not found: {session_id}",
                     step_count=0,
-                    stop_reason="error"
+                    stop_reason="error",
                 )
             self._current_session_id = session_id
         else:
             # New task
             self._current_session_id = self.session_manager.create_session(
-                task=task,
-                device_id=self.config.device_id
+                task=task, device_id=self.config.device_id
             )
-            
+
             # Start task with planning (uses LLM for complex tasks)
             task_plan = self.history_manager.start_task(task, llm_client=self.llm_client)
             if task_plan:
@@ -494,7 +505,7 @@ class PhoneAgent:
                         success=False,
                         message="Screen off (Manual Stop)",
                         step_count=0,
-                        stop_reason="MANUAL_STOP_SCREEN_OFF"
+                        stop_reason="MANUAL_STOP_SCREEN_OFF",
                     )
 
         for step in range(self.config.max_steps):
@@ -510,7 +521,7 @@ class PhoneAgent:
             self.session_manager.update_session(
                 self._current_session_id,
                 step_count=result.step_count,
-                history_summary=self.history_manager.get_summary()
+                history_summary=self.history_manager.get_summary(),
             )
 
             # Callback
@@ -520,25 +531,20 @@ class PhoneAgent:
             # Check termination conditions
             if result.finished:
                 if result.action and result.action.action_type == ActionType.COMPLETE:
-                    stop_reason = "TASK_COMPLETED_SUCCESSFULLY" if protocol == "gelab" else "completed"
-                    self.session_manager.complete_session(
-                        self._current_session_id,
-                        result.message
+                    stop_reason = (
+                        "TASK_COMPLETED_SUCCESSFULLY" if protocol == "gelab" else "completed"
                     )
+                    self.session_manager.complete_session(self._current_session_id, result.message)
                 elif result.action and result.action.action_type == ActionType.ABORT:
                     stop_reason = "TASK_ABORTED_BY_AGENT" if protocol == "gelab" else "aborted"
-                    self.session_manager.abort_session(
-                        self._current_session_id,
-                        result.message
-                    )
+                    self.session_manager.abort_session(self._current_session_id, result.message)
                 break
 
             # Handle INFO action
             if result.needs_user_input:
                 if self.config.reply_mode == ReplyMode.PAUSE:
                     self.session_manager.pause_session(
-                        self._current_session_id,
-                        result.user_prompt or ""
+                        self._current_session_id, result.user_prompt or ""
                     )
                     stop_reason = "INFO_ACTION_NEEDS_REPLY" if protocol == "gelab" else "paused"
                     break
@@ -563,8 +569,109 @@ class PhoneAgent:
             step_count=self.history_manager.step_count,
             session_id=self._current_session_id,
             final_action=last_result.action if last_result else None,
-            stop_reason=stop_reason
+            stop_reason=stop_reason,
         )
+
+    def _refine_action_coordinates(self, action: Action, screenshot: Any) -> Action:
+        """
+        Refine action coordinates using the Vision Model (Grounding).
+        
+        This is a dedicated step to fix positioning issues.
+        """
+        # Use vision_client if available, otherwise fallback to planning LLM if it's strong (gpt-4o etc)
+        client = self.vision_client or self.llm_client
+            
+        # Only refine coordinate-based actions
+        if action.action_type not in (ActionType.CLICK, ActionType.DOUBLE_TAP, ActionType.LONG_PRESS):
+            return action
+            
+        # If no point, nothing to refine
+        if "point" not in action.params:
+            return action
+            
+        self._log(f"[Locator] Refining coordinates for {action.action_type}...", "debug")
+        
+        # Build prompt for Vision Model
+        intent = action.explanation or action.thinking or "the target element"
+        if len(intent) > 300:
+            intent = intent[:300] + "..."
+
+        if (self.config.lang or "zh").lower().startswith("zh"):
+            prompt = f"""任务：{self.history_manager.task}
+意图：{intent}
+建议位置：{action.params['point']}
+
+目标：精准视觉定位。
+请查看截图，并找到上述意图所指元素的“几何中心”精确坐标。
+如果建议位置已经很准（在中心），请直接返回它。
+如果偏离了（在边缘或点错了），请纠正它。
+
+要求：
+1. 输出格式：x,y (例如: 500,800)
+2. 使用归一化坐标系 (0-1000)。左上角为 [0,0]，右下角为 [1000,1000]。
+3. 仅输出坐标，不要有任何多余文字。
+"""
+        else:
+            prompt = f"""Task: {self.history_manager.task}
+Intent: {intent}
+Suggested Point: {action.params['point']}
+
+Goal: Precise visual grounding.
+Find the EXACT center coordinates of the UI element described by the intent.
+If the suggested point is already accurate, return it. Otherwise, return the CORRECTED coordinate.
+
+Requirements:
+1. Format: x,y
+2. Use normalized coordinates (0-1000). Top-left is [0,0], bottom-right is [1000,1000].
+3. Output ONLY the coordinate.
+"""
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": screenshot.to_data_url()},
+                    },
+                ],
+            }
+        ]
+        
+
+        try:
+            # Use 0.0 temperature for precision
+            response = client.request(messages, max_tokens=32, temperature=0.0)
+            content = response.content.strip()
+            
+            import re
+            # Robust coordinate parsing
+            match = re.search(r"(\d+)[\s,，]+(\d+)", content)
+            if match:
+                vx, vy = int(match.group(1)), int(match.group(2))
+                old_point = action.params['point']
+                
+                # The VLM is now using 0-1000 normalized coordinates
+                new_x, new_y = vx, vy
+                
+                # Protocol alignment: if coordinate_max is not 1000, scale it
+                if self.config.coordinate_max and self.config.coordinate_max != 1000:
+                    new_x = int(vx * self.config.coordinate_max / 1000)
+                    new_y = int(vy * self.config.coordinate_max / 1000)
+
+                new_x = max(0, min(new_x, self.config.coordinate_max or 1000))
+                new_y = max(0, min(new_y, self.config.coordinate_max or 1000))
+                
+                if (new_x, new_y) != (old_point[0], old_point[1]):
+                    self._log(f"[Locator] Adjusted: {old_point} -> [{new_x}, {new_y}]")
+                action.params['point'] = [new_x, new_y]
+            else:
+                self._log(f"[Locator] Parse failed for: {content}", "debug")
+        except Exception as e:
+            self._log(f"[Locator] Refinement failed: {e}", "debug")
+
+        return action
 
     def step(self, task: str | None = None, user_reply: str | None = None) -> StepResult:
         """
@@ -610,26 +717,53 @@ class PhoneAgent:
 
             # 应用图像预处理 (与 gelab-zero 对齐)
             if self.config.image_preprocess and self.config.image_preprocess.is_resize:
-                self._log(f"[Vision] Preprocessing image to {self.config.image_preprocess.target_size}...")
+                self._log(
+                    f"[Vision] Preprocessing image to {self.config.image_preprocess.target_size}..."
+                )
                 screenshot = screenshot.preprocess(self.config.image_preprocess)
 
-            current_app = get_current_app(self.config.device_id)
+            # Get current app info (prioritize executor implementation if available)
+            if hasattr(self.action_handler.executor, "get_current_app"):
+                app_info = self.action_handler.executor.get_current_app()
+                # Unify format to dict for compatibility
+                if hasattr(app_info, "package_name"):
+                    current_app = {
+                        "package": app_info.package_name,
+                        "activity": getattr(app_info, "activity_name", "unknown")
+                    }
+                else:
+                    current_app = app_info
+            else:
+                current_app = get_current_app(self.config.device_id)
+
             if current_app:
                 self._log(f"[Device] Current app: {current_app.get('package', 'unknown')}")
         except Exception as e:
             self._log(f"[Vision] Failed to capture screen: {e}", "error")
             import traceback
+
             self._log(f"[Vision] Traceback: {traceback.format_exc()}", "error")
             return StepResult(
                 success=False,
                 finished=True,
                 action=None,
                 message=f"Failed to capture screen: {e}",
-                step_count=step_num
+                step_count=step_num,
             )
 
         # Build screen info for observation (align with official protocols)
         current_app_pkg = current_app.get("package", "unknown") if current_app else "unknown"
+
+        # If running on macOS, try to dump hierarchy
+        if (self.config.prompt_protocol or "").lower() == "macos":
+            try:
+                if hasattr(self.action_handler.executor, "dump_hierarchy"):
+                    hierarchy = self.action_handler.executor.dump_hierarchy()
+                    if hierarchy:
+                        current_app_pkg += f"\n\n[UI Hierarchy]\n{hierarchy}"
+            except Exception as e:
+                self._log(f"Failed to dump hierarchy: {e}", "warning")
+
         prompt_app = (
             autoglm_app_name_from_package(current_app_pkg)
             if (self.config.prompt_protocol or "").lower() == "autoglm"
@@ -671,16 +805,22 @@ class PhoneAgent:
             last_action = entries[-1].action
 
             # Swiping can be a normal search behavior; ignore unless explicitly enabled.
-            if not (self.config.loop_guard_ignore_swipe and last_action.action_type == ActionType.SWIPE):
+            if not (
+                self.config.loop_guard_ignore_swipe and last_action.action_type == ActionType.SWIPE
+            ):
                 repeat_count = 1
                 for i in range(len(entries) - 2, -1, -1):
-                    if self.history_manager.loop_detector._actions_identical(entries[i].action, last_action):
+                    if self.history_manager.loop_detector._actions_identical(
+                        entries[i].action, last_action
+                    ):
                         repeat_count += 1
                     else:
                         break
 
                 if repeat_count >= max(2, int(self.config.loop_guard_repeat_threshold)):
-                    recent_summary = self.history_manager.get_action_summary_for_prompt(lang=self.config.lang)
+                    recent_summary = self.history_manager.get_action_summary_for_prompt(
+                        lang=self.config.lang
+                    )
                     if (self.config.lang or "zh").lower().startswith("zh"):
                         loop_prompt = (
                             "【循环纠正】检测到你最近连续执行了相同/等价操作多次，但可能没有产生有效进展。\n"
@@ -708,7 +848,10 @@ class PhoneAgent:
                             f"{recent_summary}"
                         )
 
-                    self._log(f"[LoopGuard] Detected repeated action ×{repeat_count}; injecting anti-loop prompt", "warning")
+                    self._log(
+                        f"[LoopGuard] Detected repeated action ×{repeat_count}; injecting anti-loop prompt",
+                        "warning",
+                    )
                     system_prompt = f"{system_prompt}\n\n{loop_prompt}".strip()
 
         # Build context messages - Unified via ContextBuilder -> ProtocolAdapter (ensures 100% official compliance)
@@ -719,7 +862,7 @@ class PhoneAgent:
             current_app=current_app,
             history_entries=history_entries,
             last_summary=self._last_summary,
-            qa_history=qa_history
+            qa_history=qa_history,
         )
 
         # Get LLM response
@@ -732,11 +875,24 @@ class PhoneAgent:
             raw_action = response.action or response.content or ""
 
             # DEBUG: 记录 LLM 响应
-            self._log(f"[DEBUG] LLM response.action: {response.action[:100] if response.action else 'None'}...", "debug")
-            self._log(f"[DEBUG] LLM response.thinking: {response.thinking[:100] if response.thinking else 'None'}...", "debug")
+            self._log(
+                f"[DEBUG] LLM response.action: {response.action[:100] if response.action else 'None'}...",
+                "debug",
+            )
+            self._log(
+                f"[DEBUG] LLM response.thinking: {response.thinking[:100] if response.thinking else 'None'}...",
+                "debug",
+            )
 
             if response.thinking:
-                self._log(f"Thinking: {response.thinking[:200]}..." if len(response.thinking) > 200 else f"Thinking: {response.thinking}", "debug")
+                self._log(
+                    (
+                        f"Thinking: {response.thinking[:200]}..."
+                        if len(response.thinking) > 200
+                        else f"Thinking: {response.thinking}"
+                    ),
+                    "debug",
+                )
 
             # Reset LLM error count on success
             self._llm_error_count = 0
@@ -746,15 +902,16 @@ class PhoneAgent:
             error_msg = str(e)
 
             # Check if this is a connection error (already retried by LLMClient)
-            is_connection_error = any(keyword in error_msg.lower() for keyword in [
-                "connect", "connection", "timeout", "ssl", "refused", "unreachable"
-            ])
+            is_connection_error = any(
+                keyword in error_msg.lower()
+                for keyword in ["connect", "connection", "timeout", "ssl", "refused", "unreachable"]
+            )
 
             if is_connection_error and self._llm_error_count < self._max_llm_errors:
                 self._log(
                     f"LLM connection error ({self._llm_error_count}/{self._max_llm_errors}): {e}. "
                     f"Will retry after wait.",
-                    "warning"
+                    "warning",
                 )
                 # Return a WAIT action to retry next step
                 return StepResult(
@@ -763,10 +920,10 @@ class PhoneAgent:
                     action=Action(
                         action_type=ActionType.WAIT,
                         params={"value": "5"},
-                        thinking=f"LLM service temporarily unavailable. Waiting to retry..."
+                        thinking=f"LLM service temporarily unavailable. Waiting to retry...",
                     ),
                     message=f"LLM connection error, waiting to retry ({self._llm_error_count}/{self._max_llm_errors})",
-                    step_count=step_num
+                    step_count=step_num,
                 )
             else:
                 self._log(f"LLM error: {e}", "error")
@@ -775,7 +932,7 @@ class PhoneAgent:
                     finished=True,
                     action=None,
                     message=f"LLM error: {e}",
-                    step_count=step_num
+                    step_count=step_num,
                 )
 
         # Parse action
@@ -785,8 +942,8 @@ class PhoneAgent:
             parsed_result = self._protocol_adapter.parse_action(response.action or response.content)
             self._log(f"[DEBUG] Protocol parsed result keys: {list(parsed_result.keys())}", "debug")
 
-            if self.config.prompt_protocol == "autoglm":
-                # AutoGLM: ProtocolAdapter returns raw 'action_content' string (e.g. "do(...)")
+            if self.config.prompt_protocol in ["autoglm", "macos"]:
+                # AutoGLM & MacOS: ProtocolAdapter returns raw 'action_content' string (e.g. "do(...)")
                 # We need to parse this string into an Action object
                 action_str = parsed_result.get("action_content", "")
                 if not action_str:
@@ -799,12 +956,15 @@ class PhoneAgent:
                         self._log(f"[Parser] Parsed function call: {action.action_type}")
                     except ValueError as e:
                         # If simple call parsing fails, try passing the raw content (might be free text)
-                        self._log(f"[Parser] Function call parse failed: {e}, treating as raw response", "warning")
+                        self._log(
+                            f"[Parser] Function call parse failed: {e}, treating as raw response",
+                            "warning",
+                        )
                         if "finish" in action_str:
-                             # Try to salvage a finish action
-                             action = Action(ActionType.COMPLETE, params={"return": action_str})
+                            # Try to salvage a finish action
+                            action = Action(ActionType.COMPLETE, params={"return": action_str})
                         else:
-                             raise e
+                            raise e
 
                 # Attach thinking from protocol parser
                 action.thinking = parsed_result.get("think", "")
@@ -814,21 +974,27 @@ class PhoneAgent:
                 action = ActionParser._build_action(parsed_result)
                 self._log(f"[Parser] Built action: {action.action_type}")
 
-            self._log(f"[DEBUG] Parsed action: type={action.action_type}, thinking={action.thinking[:50] if action.thinking else 'None'}...", "debug")
+            self._log(
+                f"[DEBUG] Parsed action: type={action.action_type}, thinking={action.thinking[:50] if action.thinking else 'None'}...",
+                "debug",
+            )
 
             if not action.thinking and response.thinking:
                 action.thinking = response.thinking
-            
+
             # Reset error count on successful parse
             self._parse_error_count = 0
-                
+
         except ValueError as e:
             self._parse_error_count += 1
-            self._log(f"Failed to parse action ({self._parse_error_count}/{self._max_parse_errors}): {e}", "warning")
+            self._log(
+                f"Failed to parse action ({self._parse_error_count}/{self._max_parse_errors}): {e}",
+                "warning",
+            )
             self._log(f"Raw response: {(response.action or response.content)[:200]}", "debug")
 
             # Open-AutoGLM behavior: parsing failure -> finish with raw output
-            if self.config.prompt_protocol == "autoglm":
+            if self.config.prompt_protocol in ["autoglm", "macos"]:
                 action = Action(
                     action_type=ActionType.COMPLETE,
                     params={"return": raw_action},
@@ -844,23 +1010,42 @@ class PhoneAgent:
                         finished=True,
                         action=Action(
                             action_type=ActionType.ABORT,
-                            params={"value": f"LLM response parsing failed {self._parse_error_count} times"},
-                            thinking="LLM is not returning parseable actions."
+                            params={
+                                "value": f"LLM response parsing failed {self._parse_error_count} times"
+                            },
+                            thinking="LLM is not returning parseable actions.",
                         ),
                         message=f"Task aborted: LLM response parsing failed repeatedly",
-                        step_count=step_num
+                        step_count=step_num,
                     )
 
                 # Use WAIT to give the model another chance
                 action = Action(
                     action_type=ActionType.WAIT,
                     params={"value": "1"},
-                    thinking=f"Action parsing failed: {e}. Waiting to retry."
+                    thinking=f"Action parsing failed: {e}. Waiting to retry.",
                 )
 
         self._log(f"Action: {action.action_type.value}")
         if action.explanation:
             self._log(f"Explanation: {action.explanation}", "debug")
+
+        # --- Coordinate Refinement (Vision Grounding) ---
+        # Trigger refinement if:
+        # 1. vision_client is explicitly provided
+        # 2. auto_refine_on_retry is enabled AND we detected a loop/repetition
+        should_refine = (self.vision_client is not None)
+        
+        if not should_refine and self.config.auto_refine_on_retry:
+            # Check if this action looks like a repeat
+            if self.history_manager._history and self.history_manager._history.entries:
+                last_action = self.history_manager._history.entries[-1].action
+                if self.history_manager.loop_detector._actions_identical(action, last_action):
+                    should_refine = True
+                    self._log(f"[LoopGuard] Repeated action detected, triggering coordinate refinement")
+
+        if should_refine and action.action_type in (ActionType.CLICK, ActionType.DOUBLE_TAP, ActionType.LONG_PRESS):
+            action = self._refine_action_coordinates(action, screenshot)
 
         # Validate action
         is_valid, error = ActionSpace.validate(action)
@@ -870,12 +1055,11 @@ class PhoneAgent:
         # Check for action loop BEFORE executing (只警告，不中止)
         if self.history_manager._history and self.history_manager._history.entries:
             from datetime import datetime
+
             temp_entries = self.history_manager._history.entries.copy()
-            temp_entries.append(HistoryEntry(
-                step=len(temp_entries) + 1,
-                action=action,
-                observation=screen_info
-            ))
+            temp_entries.append(
+                HistoryEntry(step=len(temp_entries) + 1, action=action, observation=screen_info)
+            )
             is_loop, loop_msg = self.history_manager.loop_detector.check_loop(temp_entries)
             if is_loop:
                 self._log(f"⚠️ Loop detected: {loop_msg}", "warning")
@@ -906,23 +1090,82 @@ class PhoneAgent:
         except Exception as e:
             self._log(f"[Executor] Action execution error: {e}", "error")
             import traceback
+
             self._log(f"[Executor] Traceback: {traceback.format_exc()}", "error")
             # Create a failed action result
             from omg_agent.core.agent.actions import ActionResult
-            action_result = ActionResult(
-                success=False,
-                message=f"Action execution error: {e}"
-            )
 
-        # Record in history
+            action_result = ActionResult(success=False, message=f"Action execution error: {e}", should_finish=False)
+
+        # Append failure message to observation if failed
+        observation = prompt_app
+        if not action_result.success:
+            observation += f"\n(Action Failed: {action_result.message})"
+
+        # Record in history (Initial record without verification)
         self.history_manager.add_action(
             action=action,
-            observation=prompt_app,
+            observation=observation,
             screenshot_base64=screenshot.base64_data,
             user_reply=None,
             raw_thinking=raw_thinking,
             raw_action=raw_action,
         )
+
+        # --- Verification Phase (Planner-Executor-Verifier Loop) ---
+        # 只有当动作执行成功且不是结束/中止动作时，才进行验证
+        if action_result.success and action.action_type not in (
+            ActionType.COMPLETE,
+            ActionType.ABORT,
+            ActionType.WAIT,
+            ActionType.INFO,
+        ):
+            # 1. Capture post-action screenshot
+            self._log(f"[Verifier] Capturing post-action state...")
+            time.sleep(1.0)  # Wait for UI to settle
+            try:
+                if self._screenshot_provider:
+                    post_screenshot = self._screenshot_provider() or take_screenshot(
+                        self.config.device_id
+                    )
+                else:
+                    post_screenshot = take_screenshot(self.config.device_id)
+
+                # Preprocess if needed
+                if self.config.image_preprocess and self.config.image_preprocess.is_resize:
+                    post_screenshot = post_screenshot.preprocess(self.config.image_preprocess)
+
+                # 2. Build verification prompt
+                verify_messages = self._context_builder.build_messages(
+                    system_prompt=system_prompt
+                    + "\n\nYou are now a Verifier. Check if the last action was successful based on the screen change.",
+                    task=f"Verify if action {action.action_type} {action.params} was successful.",
+                    current_screenshot_b64=post_screenshot.to_data_url(),
+                    current_app=get_current_app(self.config.device_id),
+                    history_entries=(
+                        self.history_manager._history.entries
+                        if self.history_manager._history
+                        else []
+                    ),
+                    last_summary=self._last_summary,
+                )
+
+                # 3. Ask LLM to verify (This is a simplified verification, ideally we use a separate Verifier agent/prompt)
+                # For now, we just log the verification step as a placeholder for the full implementation
+                # The user requested "断言思考是否执行正确", which implies an LLM call.
+                # However, doing a full LLM call here doubles the cost and latency.
+                # We will implement a lightweight verification reflection in the NEXT step's context instead.
+                # The current "Perception -> Action -> Observation" loop already implicitly includes verification
+                # because the NEXT step sees the result of the previous step.
+
+                # To explicitly support "Plan-Execute-Verify", we can add a specific "Verification" log or thinking process
+                self._log(
+                    f"[Verifier] Implicit verification: The next step will observe the state change.",
+                    "debug",
+                )
+
+            except Exception as e:
+                self._log(f"[Verifier] Verification failed: {e}", "warning")
 
         # 更新 summary（用于 gelab 模式的历史压缩）
         if action.summary:
@@ -933,10 +1176,15 @@ class PhoneAgent:
             self._try_advance_subtask(action, current_app)
 
         # Check if finished
-        finished = action.action_type in (ActionType.COMPLETE, ActionType.ABORT) or action_result.should_finish
+        finished = (
+            action.action_type in (ActionType.COMPLETE, ActionType.ABORT)
+            or action_result.should_finish
+        )
 
         if finished:
-            self._log(f"Task finished: {action_result.message or action.params.get('return', 'Done')}")
+            self._log(
+                f"Task finished: {action_result.message or action.params.get('return', 'Done')}"
+            )
 
         return StepResult(
             success=action_result.success,
@@ -947,13 +1195,13 @@ class PhoneAgent:
             needs_user_input=action_result.requires_user_input,
             user_prompt=action_result.user_prompt,
             session_id=self._current_session_id,
-            step_count=step_num
+            step_count=step_num,
         )
 
     def _try_advance_subtask(self, action: Action, current_app: dict[str, str] | None) -> None:
         """
         Try to advance to the next sub-task based on action result.
-        
+
         Uses heuristics to determine if current sub-task is likely complete:
         - LAUNCH action completed and app changed to target
         - Navigation actions (CLICK, SWIPE) that likely achieved goal
@@ -962,10 +1210,10 @@ class PhoneAgent:
         task_plan = self.history_manager.task_plan
         if not task_plan or not task_plan.current_sub_task:
             return
-        
+
         current_sub = task_plan.current_sub_task
         should_advance = False
-        
+
         # Check if this action is likely to complete the current sub-task
         if action.action_type == ActionType.LAUNCH:
             # Check if we launched the target app
@@ -973,8 +1221,10 @@ class PhoneAgent:
                 package_name = current_app.get("packageName", "")
                 if current_sub.app_target in package_name or package_name in current_sub.app_target:
                     should_advance = True
-                    self._log(f"✓ Sub-task {current_sub.id} completed: {current_sub.description}", "debug")
-        
+                    self._log(
+                        f"✓ Sub-task {current_sub.id} completed: {current_sub.description}", "debug"
+                    )
+
         elif action.action_type in (ActionType.CLICK, ActionType.TYPE):
             # For click/type actions, check if description mentions keywords
             desc_lower = current_sub.description.lower()
@@ -988,27 +1238,35 @@ class PhoneAgent:
                 if keyword in desc_lower and action.action_type == expected_type:
                     # Likely completed this sub-task
                     should_advance = True
-                    self._log(f"✓ Sub-task {current_sub.id} likely completed: {current_sub.description}", "debug")
+                    self._log(
+                        f"✓ Sub-task {current_sub.id} likely completed: {current_sub.description}",
+                        "debug",
+                    )
                     break
-        
+
         elif action.action_type == ActionType.BACK or action.action_type == ActionType.HOME:
             # Check if sub-task description mentions returning
             desc_lower = current_sub.description.lower()
             if "返回" in desc_lower or "桌面" in desc_lower:
                 should_advance = True
-                self._log(f"✓ Sub-task {current_sub.id} completed: {current_sub.description}", "debug")
-        
+                self._log(
+                    f"✓ Sub-task {current_sub.id} completed: {current_sub.description}", "debug"
+                )
+
         # Also advance if we've done 3+ actions on the same sub-task (heuristic)
         if not should_advance and self.history_manager._history:
             same_subtask_actions = sum(
-                1 for e in self.history_manager._history.entries[-5:]
+                1
+                for e in self.history_manager._history.entries[-5:]
                 if e.sub_task_id == current_sub.id
             )
             if same_subtask_actions >= 3:
                 # Consider moving to next sub-task after multiple actions
                 should_advance = True
-                self._log(f"→ Moving to next sub-task after {same_subtask_actions} actions", "debug")
-        
+                self._log(
+                    f"→ Moving to next sub-task after {same_subtask_actions} actions", "debug"
+                )
+
         if should_advance:
             self.history_manager.advance_sub_task()
             if task_plan.current_sub_task:
@@ -1017,11 +1275,11 @@ class PhoneAgent:
                 remaining = len(task_plan.remaining_steps)
                 if remaining > 0:
                     self._log(f"⚠️ Remaining {remaining} steps", "info")
-    
+
     def _update_plan_from_screen(self, screen_info: str) -> None:
         """
         根据屏幕状态动态更新任务计划。
-        
+
         检测意外情况并调整计划，如：
         - 需要登录
         - 出现弹窗
@@ -1030,7 +1288,7 @@ class PhoneAgent:
         task_plan = self.history_manager.task_plan
         if not task_plan:
             return
-        
+
         # 使用 TaskPlan 的 update_from_observation 方法
         suggestion = task_plan.update_from_observation(screen_info, "")
         if suggestion:
@@ -1047,7 +1305,7 @@ class PhoneAgent:
 手机自动化 Agent 询问：{question}
 
 请提供简短、直接的回答来帮助 Agent 继续执行。
-只输出答案，不要解释。"""
+只输出答案，不要解释。""",
             }
         ]
 

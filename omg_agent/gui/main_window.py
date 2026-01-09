@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QSplashScreen,
     QScrollArea,
+    QInputDialog,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QBuffer, QByteArray, QIODevice, QEvent
 from PyQt6.QtGui import QFont, QAction, QKeySequence, QIcon, QPixmap, QImage
@@ -65,9 +66,9 @@ ASSETS_PATH = Path(__file__).parent.parent.parent / "assets"
 
 
 class ScreenCaptureThread(QThread):
-    """屏幕捕获线程 - ADB 实时视频流模式
-    
-    使用 ADB exec-out screencap 实现高帧率捕获
+    """屏幕捕获线程 - 支持 ADB 和 MacOS 本地模式
+
+    使用 ADB exec-out screencap 或 MacOS Quartz 实现高帧率捕获
     特性:
     - 可调节帧率 (默认15fps，最高30fps)
     - 异步处理，最小延迟
@@ -78,9 +79,12 @@ class ScreenCaptureThread(QThread):
     error = pyqtSignal(str)
     fps_updated = pyqtSignal(float)  # 实际帧率反馈
 
-    def __init__(self, device_id: Optional[str] = None, fps: int = 15):
+    def __init__(self, device_id: Optional[str] = None, fps: int = 15, mode: str = "android", display_id: Optional[int] = None, exclude_window_id: Optional[int] = None):
         super().__init__()
         self.device_id = device_id
+        self.mode = mode  # "android" or "macos"
+        self.display_id = display_id
+        self.exclude_window_id = exclude_window_id
         self.target_fps = min(fps, 30)  # 限制最大30fps
         self.interval = 1.0 / self.target_fps
         self._running = True
@@ -90,16 +94,70 @@ class ScreenCaptureThread(QThread):
     def run(self) -> None:
         import time
         import base64
-        
+
+        if self.mode == "macos":
+            self._run_macos_capture()
+        else:
+            self._run_android_capture()
+
+    def _run_macos_capture(self):
+        import time
+
+        try:
+            from omg_agent.core.agent.device.macos.executor import MacOSDevice
+
+            device = MacOSDevice(display_id=self.display_id)
+        except ImportError:
+            self.error.emit("MacOS dependencies not found")
+            return
+
+        self._last_fps_time = time.time()
+
+        while self._running:
+            start_time = time.time()
+
+            try:
+                # Capture using Quartz (returns PIL Image)
+                img = device.take_screenshot(exclude_window_id=self.exclude_window_id)
+
+                # Convert PIL to bytes (JPEG for efficiency)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=70)
+                img_bytes = buf.getvalue()
+
+                self.frame_ready.emit(img_bytes)
+
+                # Calculate FPS
+                self._frame_count += 1
+                now = time.time()
+                if now - self._last_fps_time >= 1.0:
+                    self.fps_updated.emit(self._frame_count / (now - self._last_fps_time))
+                    self._frame_count = 0
+                    self._last_fps_time = now
+
+            except Exception as e:
+                self.error.emit(f"{type(e).__name__}: {e}")
+                time.sleep(1)  # Wait before retry
+
+            # Control frame rate
+            elapsed = time.time() - start_time
+            sleep_time = max(0, self.interval - elapsed)
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    def _run_android_capture(self):
+        import time
+        import base64
+
         # 使用 base64 传输以避免 Windows 下的二进制管道问题 (CRLF 转换)
         # 虽然比 raw stream 慢一点，但兼容性最强
         base_cmd = ["adb"]
         if self.device_id:
             base_cmd.extend(["-s", self.device_id])
         base_cmd.extend(["shell", "screencap -p | base64"])
-        
+
         # 备用模式：如果 base64 太慢，可以尝试 exec-out (Linux/Mac)
-        use_exec_out = sys.platform != 'win32'
+        use_exec_out = sys.platform != "win32"
         if use_exec_out:
             base_cmd = ["adb"]
             if self.device_id:
@@ -108,44 +166,44 @@ class ScreenCaptureThread(QThread):
 
         self._last_fps_time = time.time()
         last_capture_time = 0
-        
+
         while self._running:
             try:
                 current_time = time.time()
-                
+
                 # 帧率控制
                 elapsed = current_time - last_capture_time
                 if elapsed < self.interval:
                     time.sleep(self.interval - elapsed)
                     current_time = time.time()
-                
+
                 # 捕获屏幕
-                creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+                creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
                 result = subprocess.run(
-                    base_cmd, 
-                    capture_output=True, 
-                    timeout=3, # 稍微增加超时
-                    creationflags=creationflags
+                    base_cmd,
+                    capture_output=True,
+                    timeout=3,  # 稍微增加超时
+                    creationflags=creationflags,
                 )
-                
+
                 if result.returncode == 0 and result.stdout:
                     img_data = result.stdout
-                    
+
                     # 如果是 base64 模式，需要解码
                     if not use_exec_out:
                         try:
                             # 移除可能的空白字符
-                            valid_b64 = img_data.replace(b'\r', b'').replace(b'\n', b'')
+                            valid_b64 = img_data.replace(b"\r", b"").replace(b"\n", b"")
                             img_data = base64.b64decode(valid_b64)
                         except Exception as e:
                             # 解码失败，跳过
                             continue
-                            
+
                     self.frame_ready.emit(img_data)
                     self._frame_count += 1
-                
+
                 last_capture_time = current_time
-                
+
                 # 每秒更新一次实际帧率
                 fps_elapsed = current_time - self._last_fps_time
                 if fps_elapsed >= 1.0:
@@ -153,7 +211,7 @@ class ScreenCaptureThread(QThread):
                     self.fps_updated.emit(actual_fps)
                     self._frame_count = 0
                     self._last_fps_time = current_time
-                    
+
             except subprocess.TimeoutExpired:
                 # 命令超时，跳过此帧
                 continue
@@ -164,7 +222,7 @@ class ScreenCaptureThread(QThread):
     def stop(self) -> None:
         self._running = False
         self.wait(2000)
-    
+
     def set_fps(self, fps: int) -> None:
         """动态调整帧率"""
         self.target_fps = min(max(fps, 5), 30)
@@ -184,13 +242,22 @@ class AgentThread(QThread):
     confirmation_requested = pyqtSignal(object)  # (message, result_container, event)
     takeover_requested = pyqtSignal(object)  # (message, event)
     # 新增: 步骤记录信号
-    step_recorded = pyqtSignal(int, str, str, str, bool)  # step, action_type, thinking, result, success
+    step_recorded = pyqtSignal(
+        int, str, str, str, bool
+    )  # step, action_type, thinking, result, success
 
-    def __init__(self, task: str, config: dict, screenshot_provider: Optional[callable] = None):
+    def __init__(
+        self,
+        task: str,
+        config: dict,
+        screenshot_provider: Optional[callable] = None,
+        mode: str = "android",
+    ):
         super().__init__()
         self.task = task
         self.config = config
         self.screenshot_provider = screenshot_provider
+        self.mode = mode
         self._stop = False
         self._paused = False
         self._history_mgr = get_history_manager()
@@ -211,13 +278,32 @@ class AgentThread(QThread):
             api_key = self.config.get("api_key", "EMPTY")
             model_name = self.config.get("model_name", "autoglm-phone-9b")
             agent_type = self.config.get("agent_type", "universal")
+            prompt_protocol = (self.config.get("prompt_protocol") or agent_type or "universal").lower()
 
             # 打印实际使用的配置（便于调试）
             self.log.emit(f"[Config] API URL: {api_url}")
             self.log.emit(f"[Config] Model: {model_name}")
             self.log.emit(f"[Config] Agent Type: {agent_type}")
+            if prompt_protocol != (agent_type or "").lower():
+                self.log.emit(f"[Config] Prompt Protocol Override: {prompt_protocol}")
             api_key_display = api_key[:8] + "..." if len(api_key) > 8 else api_key
             self.log.emit(f"[Config] API Key: {api_key_display}")
+
+            # Vision Config
+            vision_base_url = self.config.get("vision_base_url")
+            vision_api_key = self.config.get("vision_api_key")
+            vision_model_name = self.config.get("vision_model_name")
+            
+            vision_llm_cfg = None
+            if vision_model_name:
+                self.log.emit(f"[Config] Vision Model: {vision_model_name}")
+                vision_llm_cfg = LLMConfig(
+                    api_base=vision_base_url or api_url,
+                    api_key=vision_api_key or api_key,
+                    model=vision_model_name,
+                    temperature=0.0, # Vision grounding usually requires deterministic output
+                    max_tokens=self.config.get("max_tokens", 4096),
+                )
 
             # LLM 配置 - 传递完整参数
             llm_cfg = LLMConfig(
@@ -235,16 +321,31 @@ class AgentThread(QThread):
             max_steps = self.config.get("max_steps", 100)
             coordinate_max = self.config.get("coordinate_max", 1000)
 
+            # macOS desktop mode: enforce safe defaults
+            if prompt_protocol == "macos":
+                coordinate_max = 1000
+
             # 图像预处理配置
             image_preprocess = None
             image_config = self.config.get("image_preprocess")
-            if image_config:
+            if prompt_protocol == "macos":
+                # Do NOT resize in macOS mode; resizing (especially non-aspect) causes major click offsets.
                 from omg_agent.core.agent.device.screenshot import ImagePreprocessConfig
+
+                image_preprocess = ImagePreprocessConfig(
+                    is_resize=False,
+                    target_size=(0, 0),
+                    format="png",
+                    quality=100,
+                )
+            elif image_config:
+                from omg_agent.core.agent.device.screenshot import ImagePreprocessConfig
+
                 image_preprocess = ImagePreprocessConfig(
                     is_resize=image_config.get("is_resize", True),
                     target_size=tuple(image_config.get("target_size", [728, 728])),
                     format=image_config.get("format", "jpeg"),
-                    quality=image_config.get("quality", 85)
+                    quality=image_config.get("quality", 85),
                 )
 
             # Agent 配置 - 支持协议自适应
@@ -253,10 +354,10 @@ class AgentThread(QThread):
                 step_delay=self.config.get("step_delay", 1.5),
                 device_id=self.config.get("device_id"),
                 lang=self.config.get("lang", "zh"),
-                auto_wake_screen=self.config.get("auto_wake", True),
-                reset_to_home=self.config.get("reset_home", True),
+                auto_wake_screen=(False if prompt_protocol == "macos" else self.config.get("auto_wake", True)),
+                reset_to_home=(False if prompt_protocol == "macos" else self.config.get("reset_home", True)),
                 auto_adapt=self.config.get("auto_adapt", True),
-                prompt_protocol=agent_type,
+                prompt_protocol=prompt_protocol,
                 coordinate_max=coordinate_max,
                 image_preprocess=image_preprocess,
                 verbose=True,
@@ -269,10 +370,14 @@ class AgentThread(QThread):
                 # If no UI handler is connected, avoid deadlock by returning an empty reply.
                 try:
                     if self.receivers(self.user_input_requested) <= 0:
-                        self.log.emit("[INFO] No UI handler for user input; continuing with empty reply")
+                        self.log.emit(
+                            "[INFO] No UI handler for user input; continuing with empty reply"
+                        )
                         return ""
                 except Exception:
-                    self.log.emit("[INFO] Failed to detect user input handler; continuing with empty reply")
+                    self.log.emit(
+                        "[INFO] Failed to detect user input handler; continuing with empty reply"
+                    )
                     return ""
 
                 result_container: dict[str, str] = {}
@@ -293,10 +398,14 @@ class AgentThread(QThread):
             def _request_confirmation(message: str) -> bool:
                 try:
                     if self.receivers(self.confirmation_requested) <= 0:
-                        self.log.emit("[Confirm] No UI handler; cancelling sensitive operation by default")
+                        self.log.emit(
+                            "[Confirm] No UI handler; cancelling sensitive operation by default"
+                        )
                         return False
                 except Exception:
-                    self.log.emit("[Confirm] Failed to detect handler; cancelling sensitive operation by default")
+                    self.log.emit(
+                        "[Confirm] Failed to detect handler; cancelling sensitive operation by default"
+                    )
                     return False
 
                 result_container: dict[str, bool] = {}
@@ -351,7 +460,11 @@ class AgentThread(QThread):
                         else str(result.action.action_type)
                     )
                     action_params = result.action.params if hasattr(result.action, "params") else {}
-                    action_data = result.action.to_dict() if hasattr(result.action, "to_dict") else result.action
+                    action_data = (
+                        result.action.to_dict()
+                        if hasattr(result.action, "to_dict")
+                        else result.action
+                    )
                     action_str = (
                         json.dumps(action_data, ensure_ascii=False, indent=2)
                         if isinstance(action_data, dict)
@@ -361,7 +474,11 @@ class AgentThread(QThread):
 
                 step_num = getattr(result, "step_count", 0) or 0
                 if not step_num:
-                    step_num = len(self._history_mgr._current_task.steps) + 1 if getattr(self._history_mgr, "_current_task", None) else 1
+                    step_num = (
+                        len(self._history_mgr._current_task.steps) + 1
+                        if getattr(self._history_mgr, "_current_task", None)
+                        else 1
+                    )
 
                 self._history_mgr.add_step(
                     step_num=step_num,
@@ -373,12 +490,20 @@ class AgentThread(QThread):
                 )
 
                 self.step_done.emit(step_num, bool(getattr(result, "success", True)))
-                self.step_recorded.emit(step_num, action_type, thinking_text[:100], result.message or "", bool(getattr(result, "success", True)))
+                self.step_recorded.emit(
+                    step_num,
+                    action_type,
+                    thinking_text[:100],
+                    result.message or "",
+                    bool(getattr(result, "success", True)),
+                )
 
             agent = PhoneAgent(
                 llm_config=llm_cfg,
+                vision_llm_config=vision_llm_cfg,
                 agent_config=agent_cfg,
                 screenshot_provider=self.screenshot_provider,
+                executor=getattr(self, "executor", None),
                 confirmation_callback=_confirmation_callback,
                 takeover_callback=_takeover_callback,
                 info_callback=_info_callback,
@@ -399,6 +524,7 @@ class AgentThread(QThread):
 
         except Exception as e:
             import traceback
+
             error_msg = f"{str(e)}\n\n{traceback.format_exc()}"
             self._history_mgr.finish_task("failed", str(e))
             self.error.emit(error_msg)
@@ -477,10 +603,10 @@ class WirelessConnectDialog(QDialog):
                 ["adb", "tcpip", "5555"],
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
-                errors='ignore',
+                encoding="utf-8",
+                errors="ignore",
                 timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             if result.returncode == 0:
                 self.status_label.setText(s.wireless_tcpip_ok)
@@ -594,11 +720,31 @@ class ModelConfigDialog(QDialog):
 
         layout.addWidget(custom_group)
 
+        # === 视觉模型配置 (Vision Localization Model) ===
+        vision_group = QGroupBox("视觉定位模型 (Visual Localization Model) - 可选")
+        vision_form = QFormLayout(vision_group)
+
+        self.vision_base_url_input = QLineEdit(self.config.get("vision_base_url", "") or "")
+        self.vision_base_url_input.setPlaceholderText("留空则使用主模型 (Planning Model)")
+        vision_form.addRow("API URL", self.vision_base_url_input)
+
+        self.vision_api_key_input = QLineEdit(self.config.get("vision_api_key", "") or "")
+        self.vision_api_key_input.setPlaceholderText("留空则使用主模型 API Key")
+        self.vision_api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        vision_form.addRow("API Key", self.vision_api_key_input)
+
+        self.vision_model_name_input = QLineEdit(self.config.get("vision_model_name", "") or "")
+        self.vision_model_name_input.setPlaceholderText("例如: gpt-4o, qwen-vl-max")
+        vision_form.addRow("模型名称", self.vision_model_name_input)
+
+        layout.addWidget(vision_group)
+
         # === 高级设置 (可折叠) ===
         self.advanced_toggle = QPushButton(f"▶ {s.model_advanced}")
         self.advanced_toggle.setCheckable(True)
         self.advanced_toggle.setChecked(False)
-        self.advanced_toggle.setStyleSheet("""
+        self.advanced_toggle.setStyleSheet(
+            """
             QPushButton {
                 text-align: left;
                 padding: 8px 12px;
@@ -610,7 +756,8 @@ class ModelConfigDialog(QDialog):
             }
             QPushButton:hover { background-color: #30363d; }
             QPushButton:checked { background-color: #30363d; }
-        """)
+        """
+        )
         self.advanced_toggle.clicked.connect(self._toggle_advanced)
         layout.addWidget(self.advanced_toggle)
 
@@ -733,6 +880,12 @@ class ModelConfigDialog(QDialog):
         self.base_url_input.setText(self.config.get("api_url", ""))
         self.api_key_input.setText(self.config.get("api_key", ""))
         self.model_name_input.setText(self.config.get("model_name", ""))
+        
+        # Vision Model
+        self.vision_base_url_input.setText(self.config.get("vision_base_url", "") or "")
+        self.vision_api_key_input.setText(self.config.get("vision_api_key", "") or "")
+        self.vision_model_name_input.setText(self.config.get("vision_model_name", "") or "")
+        
         self.max_steps_input.setValue(self.config.get("max_steps", 100))
         self.temperature_input.setValue(self.config.get("temperature", 0.1))
         self.top_p_input.setValue(self.config.get("top_p", 0.95))
@@ -751,6 +904,12 @@ class ModelConfigDialog(QDialog):
             self.base_url_input.setText(profile.get("base_url", ""))
             self.api_key_input.setText(profile.get("api_key", ""))
             self.model_name_input.setText(profile.get("model_name", ""))
+            
+            # Vision Model
+            self.vision_base_url_input.setText(profile.get("vision_base_url", "") or "")
+            self.vision_api_key_input.setText(profile.get("vision_api_key", "") or "")
+            self.vision_model_name_input.setText(profile.get("vision_model_name", "") or "")
+            
             self.max_steps_input.setValue(profile.get("max_steps", 100))
             self.temperature_input.setValue(profile.get("temperature", 0.1))
             self.top_p_input.setValue(profile.get("top_p", 0.95))
@@ -771,6 +930,13 @@ class ModelConfigDialog(QDialog):
             if preset.api_key:
                 self.api_key_input.setText(preset.api_key)
             self.model_name_input.setText(preset.model_name)
+            
+            # Update Vision fields from preset (if any)
+            self.vision_base_url_input.setText(preset.vision_base_url or "")
+            if preset.vision_api_key:
+                self.vision_api_key_input.setText(preset.vision_api_key)
+            self.vision_model_name_input.setText(preset.vision_model_name or "")
+            
             self.max_steps_input.setValue(preset.max_steps)
             self.temperature_input.setValue(preset.temperature)
             self.top_p_input.setValue(preset.top_p)
@@ -793,7 +959,12 @@ class ModelConfigDialog(QDialog):
             "base_url": self.base_url_input.text().strip(),
             "api_key": self.api_key_input.text().strip(),
             "model_name": self.model_name_input.text().strip(),
-            "agent_type": getattr(self, '_current_agent_type', self.config.get("agent_type", "universal")),
+            "vision_base_url": self.vision_base_url_input.text().strip() or None,
+            "vision_api_key": self.vision_api_key_input.text().strip() or None,
+            "vision_model_name": self.vision_model_name_input.text().strip() or None,
+            "agent_type": getattr(
+                self, "_current_agent_type", self.config.get("agent_type", "universal")
+            ),
             "max_steps": self.max_steps_input.value(),
             "temperature": self.temperature_input.value(),
             "top_p": self.top_p_input.value(),
@@ -817,8 +988,10 @@ class ModelConfigDialog(QDialog):
             return
 
         reply = QMessageBox.question(
-            self, "确认删除", f"确定要删除配置 '{name}' 吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            self,
+            "确认删除",
+            f"确定要删除配置 '{name}' 吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
 
         if reply == QMessageBox.StandardButton.Yes:
@@ -837,7 +1010,9 @@ class ModelConfigDialog(QDialog):
 
     def get_config(self) -> dict:
         # agent_type 从预设或当前配置获取
-        agent_type = getattr(self, '_current_agent_type', self.config.get("agent_type", "universal"))
+        agent_type = getattr(
+            self, "_current_agent_type", self.config.get("agent_type", "universal")
+        )
 
         # 根据 agent_type 确定图像预处理配置
         if agent_type == "autoglm":
@@ -860,6 +1035,9 @@ class ModelConfigDialog(QDialog):
             "api_url": self.base_url_input.text().strip() or "http://localhost:8000/v1",
             "api_key": self.api_key_input.text().strip() or "EMPTY",
             "model_name": self.model_name_input.text().strip() or "autoglm-phone-9b",
+            "vision_base_url": self.vision_base_url_input.text().strip() or None,
+            "vision_api_key": self.vision_api_key_input.text().strip() or None,
+            "vision_model_name": self.vision_model_name_input.text().strip() or None,
             "agent_type": agent_type,
             "max_steps": self.max_steps_input.value(),
             "temperature": self.temperature_input.value(),
@@ -892,7 +1070,7 @@ class EnhancedMainWindow(QMainWindow):
         self._current_theme: ThemeName = self._config.ui.theme
         self._current_lang: LanguageCode = self._config.ui.language
         I18n.set_language(self._current_lang)
-        
+
         # 设置窗口
         self.setWindowTitle("OMG-Agent")
         self.setMinimumSize(1280, 800)
@@ -915,29 +1093,31 @@ class EnhancedMainWindow(QMainWindow):
             "coordinate_max": current_model.coordinate_max,
             "auto_wake": current_model.auto_wake,
             "reset_home": current_model.reset_home,
-            "image_preprocess": {
-                "is_resize": current_model.image_preprocess.is_resize,
-                "target_size": list(current_model.image_preprocess.target_size),
-                "format": current_model.image_preprocess.format,
-                "quality": current_model.image_preprocess.quality,
-            } if current_model.image_preprocess else None,
+            "image_preprocess": (
+                {
+                    "is_resize": current_model.image_preprocess.is_resize,
+                    "target_size": list(current_model.image_preprocess.target_size),
+                    "format": current_model.image_preprocess.format,
+                    "quality": current_model.image_preprocess.quality,
+                }
+                if current_model.image_preprocess
+                else None
+            ),
         }
 
         # 线程
         self.capture_thread: Optional[ScreenCaptureThread] = None
         self.agent_thread: Optional[AgentThread] = None
         self.current_device: Optional[str] = None
+        self._macos_device = None  # Persistent macOS device instance
 
         # 任务历史
         self._task_history: list = []
         self._current_task_record: Optional[dict] = None
 
-
         # Frame Cache for AI
         self._frame_cache: Optional[np.ndarray] = None
         self._frame_lock = threading.Lock()
-
-
 
         # 构建界面
         self._apply_theme()
@@ -952,7 +1132,7 @@ class EnhancedMainWindow(QMainWindow):
         # 初始化
         self._refresh_devices()
         self._sync_agent_combo_from_config()
-        
+
         # 首次启动引导 - 延迟显示以确保窗口已完全加载
         if not self._config.ui.modern_ui_intro_shown:
             QTimer.singleShot(1000, self._show_modern_ui_intro)
@@ -971,10 +1151,10 @@ class EnhancedMainWindow(QMainWindow):
     def _save_config(self) -> None:
         """保存配置到用户目录"""
         from omg_agent.core.config import ModelProfile, UIConfig, save_config
-        
+
         # 获取配置名称 (从预设或自定义)
         profile_name = self.model_config.get("profile_name", "自定义")
-        
+
         # 创建模型配置档案
         profile = ModelProfile(
             name=profile_name,
@@ -988,7 +1168,7 @@ class EnhancedMainWindow(QMainWindow):
             auto_wake=self.model_config.get("auto_wake", True),
             reset_home=self.model_config.get("reset_home", True),
         )
-        
+
         # 保存到配置
         self._config.set_model(profile)
         self._config.ui = UIConfig(
@@ -996,7 +1176,7 @@ class EnhancedMainWindow(QMainWindow):
             language=self._current_lang,
         )
         self._config.last_device = self.current_device
-        
+
         # 保存到文件
         save_config(self._config)
 
@@ -1052,7 +1232,7 @@ class EnhancedMainWindow(QMainWindow):
 
         # 主题子菜单
         theme_menu = view_menu.addMenu(s.theme)
-        
+
         self._dark_action = QAction(s.dark_theme, self)
         self._dark_action.setCheckable(True)
         self._dark_action.setChecked(self._current_theme == "dark")
@@ -1100,7 +1280,8 @@ class EnhancedMainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setHandleWidth(4)  # 加宽拖动条，更容易拖动
         self.splitter.setChildrenCollapsible(False)  # 禁止子组件折叠
-        self.splitter.setStyleSheet("""
+        self.splitter.setStyleSheet(
+            """
             QSplitter::handle {
                 background-color: #30363d;
             }
@@ -1110,7 +1291,8 @@ class EnhancedMainWindow(QMainWindow):
             QSplitter::handle:pressed {
                 background-color: #1f6feb;
             }
-        """)
+        """
+        )
 
         phone_container = QWidget()
         phone_container.setMinimumWidth(300)  # 投屏区域最小宽度
@@ -1181,7 +1363,8 @@ class EnhancedMainWindow(QMainWindow):
         self.btn_refresh.setFixedWidth(52)
         self.btn_refresh.setToolTip(s.refresh)
         self.btn_refresh.clicked.connect(self._refresh_devices)
-        self.btn_refresh.setStyleSheet("""
+        self.btn_refresh.setStyleSheet(
+            """
             QPushButton {
                 font-size: 16px;
                 font-weight: bold;
@@ -1190,7 +1373,8 @@ class EnhancedMainWindow(QMainWindow):
             QPushButton:hover {
                 background-color: rgba(100, 150, 255, 0.2);
             }
-        """)
+        """
+        )
         device_row.addWidget(self.btn_refresh)
 
         screen_layout.addLayout(device_row)
@@ -1198,7 +1382,7 @@ class EnhancedMainWindow(QMainWindow):
         # 截屏控制
         control_row = QHBoxLayout()
         control_row.setSpacing(6)
-        
+
         # 手动截屏按钮
         self.btn_screenshot = QPushButton("📷 截屏")
         self.btn_screenshot.setObjectName("primary")
@@ -1285,7 +1469,8 @@ class EnhancedMainWindow(QMainWindow):
         # 日志视图 (放在第一个)
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setStyleSheet("""
+        self.log_view.setStyleSheet(
+            """
             QTextEdit {
                 font-family: 'Cascadia Code', Consolas, monospace;
                 font-size: 12px;
@@ -1295,13 +1480,15 @@ class EnhancedMainWindow(QMainWindow):
                 color: #8b949e;
                 padding: 8px;
             }
-        """)
+        """
+        )
         self.output_tabs.addTab(self.log_view, s.logs)
 
         # 思考视图 (放在第二个)
         self.thinking_view = QTextEdit()
         self.thinking_view.setReadOnly(True)
-        self.thinking_view.setStyleSheet("""
+        self.thinking_view.setStyleSheet(
+            """
             QTextEdit {
                 font-family: 'Microsoft YaHei', 'Segoe UI', sans-serif;
                 font-size: 13px;
@@ -1311,7 +1498,8 @@ class EnhancedMainWindow(QMainWindow):
                 color: #c9d1d9;
                 padding: 8px;
             }
-        """)
+        """
+        )
         self.output_tabs.addTab(self.thinking_view, s.thinking)
 
         # 历史视图 - 使用列表+详情的组合视图
@@ -1319,32 +1507,33 @@ class EnhancedMainWindow(QMainWindow):
         history_layout = QVBoxLayout(self.history_widget)
         history_layout.setSpacing(6)
         history_layout.setContentsMargins(0, 0, 0, 0)
-        
+
         # 历史任务列表
         self.history_list = QComboBox()
         self.history_list.setMinimumHeight(32)
         self.history_list.currentIndexChanged.connect(self._on_history_select)
         history_layout.addWidget(self.history_list)
-        
+
         # 历史操作按钮
         history_btn_row = QHBoxLayout()
         self.btn_refresh_history = QPushButton("🔄 刷新")
         self.btn_refresh_history.clicked.connect(self._refresh_history_list)
         history_btn_row.addWidget(self.btn_refresh_history)
-        
+
         self.btn_delete_history = QPushButton("🗑️ 删除")
         self.btn_delete_history.clicked.connect(self._delete_current_history)
         history_btn_row.addWidget(self.btn_delete_history)
-        
+
         self.btn_clear_history = QPushButton("清空全部")
         self.btn_clear_history.clicked.connect(self._clear_all_history)
         history_btn_row.addWidget(self.btn_clear_history)
         history_layout.addLayout(history_btn_row)
-        
+
         # 历史详情视图
         self.history_view = QTextEdit()
         self.history_view.setReadOnly(True)
-        self.history_view.setStyleSheet("""
+        self.history_view.setStyleSheet(
+            """
             QTextEdit {
                 font-family: 'Microsoft YaHei', 'Segoe UI', sans-serif;
                 font-size: 12px;
@@ -1354,11 +1543,12 @@ class EnhancedMainWindow(QMainWindow):
                 color: #c9d1d9;
                 padding: 8px;
             }
-        """)
+        """
+        )
         history_layout.addWidget(self.history_view, stretch=1)
-        
+
         self.output_tabs.addTab(self.history_widget, s.history)
-        
+
         # 初始加载历史列表
         self._refresh_history_list()
 
@@ -1389,10 +1579,10 @@ class EnhancedMainWindow(QMainWindow):
                 ["adb", "devices"],
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
-                errors='ignore',
+                encoding="utf-8",
+                errors="ignore",
                 timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             lines = result.stdout.strip().split("\n")[1:]
             devices = [line.split("\t")[0] for line in lines if "\tdevice" in line]
@@ -1442,8 +1632,10 @@ class EnhancedMainWindow(QMainWindow):
             self.model_config["step_delay"] = 1.0
             self.model_config["max_steps"] = 100
             self.model_config["image_preprocess"] = {
-                "is_resize": False, "target_size": [1080, 2400],
-                "format": "png", "quality": 100
+                "is_resize": False,
+                "target_size": [1080, 2400],
+                "format": "png",
+                "quality": 100,
             }
         elif agent_type == "gelab":
             self.model_config["coordinate_max"] = 1000
@@ -1454,8 +1646,10 @@ class EnhancedMainWindow(QMainWindow):
             self.model_config["step_delay"] = 2.0
             self.model_config["max_steps"] = 400
             self.model_config["image_preprocess"] = {
-                "is_resize": True, "target_size": [728, 728],
-                "format": "jpeg", "quality": 85
+                "is_resize": True,
+                "target_size": [728, 728],
+                "format": "jpeg",
+                "quality": 85,
             }
         else:  # universal
             self.model_config["coordinate_max"] = 1000
@@ -1466,8 +1660,10 @@ class EnhancedMainWindow(QMainWindow):
             self.model_config["step_delay"] = 1.5
             self.model_config["max_steps"] = 100
             self.model_config["image_preprocess"] = {
-                "is_resize": True, "target_size": [728, 728],
-                "format": "jpeg", "quality": 85
+                "is_resize": True,
+                "target_size": [728, 728],
+                "format": "jpeg",
+                "quality": 85,
             }
 
         self._log(f"🔄 Agent 切换为 {AGENT_TYPE_INFO[agent_type]['name']}")
@@ -1499,10 +1695,10 @@ class EnhancedMainWindow(QMainWindow):
                 ["adb", "connect", address],
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
-                errors='ignore',
+                encoding="utf-8",
+                errors="ignore",
                 timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
 
             if "connected" in result.stdout.lower():
@@ -1520,7 +1716,11 @@ class EnhancedMainWindow(QMainWindow):
         """断开所有无线设备"""
         s = self._s
         try:
-            subprocess.run(["adb", "disconnect"], timeout=10, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+            subprocess.run(
+                ["adb", "disconnect"],
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
             self._log(s.log_disconnected_all)
             self._refresh_devices()
         except Exception as e:
@@ -1537,10 +1737,10 @@ class EnhancedMainWindow(QMainWindow):
                 ["adb", "-s", self.current_device, "shell", "wm", "size"],
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
-                errors='ignore',
+                encoding="utf-8",
+                errors="ignore",
                 timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             # 解析输出：Physical size: 1080x2400
             output = result.stdout.strip()
@@ -1565,11 +1765,11 @@ class EnhancedMainWindow(QMainWindow):
         if not self.current_device:
             QMessageBox.warning(self, s.notice, s.please_connect_device)
             return
-        
+
         try:
             from omg_agent.core.agent.device import get_screenshot
             import base64
-            
+
             screenshot = get_screenshot(self.current_device)
             if screenshot:
                 img_data = base64.b64decode(screenshot.base64_data)
@@ -1594,9 +1794,12 @@ class EnhancedMainWindow(QMainWindow):
             self._log(f"Screen size: {real_screen_size[0]}x{real_screen_size[1]}")
 
         # 使用 ADB 实时视频流模式 (8fps，低帧率省资源)
+        display_id = self._get_current_display_id() if (self.current_device == "macos" or (hasattr(self, "mode") and self.mode == "macos")) else None
         self.capture_thread = ScreenCaptureThread(
             device_id=self.current_device,
             fps=8,  # 低帧率，省资源，AI执行时会自动更新
+            mode=("macos" if display_id is not None else "android"),
+            display_id=display_id
         )
         self.capture_thread.frame_ready.connect(self.phone_screen.update_frame)
         self.capture_thread.error.connect(lambda e: self._log(s.log_screen_error.format(e)))
@@ -1607,7 +1810,7 @@ class EnhancedMainWindow(QMainWindow):
         self.btn_stop_screen.setEnabled(True)
         self.status_indicator.set_status("connected", "投屏中...")
         self._log("▶ 开始投屏 (8fps)")
-    
+
     def _on_fps_update(self, fps: float) -> None:
         """更新 FPS 显示"""
         self.status_indicator.set_status("connected", f"投屏中 ({fps:.1f} FPS)")
@@ -1615,7 +1818,7 @@ class EnhancedMainWindow(QMainWindow):
     def _stop_capture(self) -> None:
         """停止截图"""
         s = self._s
-        
+
         # 停止 ADB 截图线程
         if self.capture_thread:
             self.capture_thread.stop()
@@ -1689,7 +1892,11 @@ class EnhancedMainWindow(QMainWindow):
             return
         try:
             cmd = ["adb", "-s", self.current_device, "shell", "input"] + list(args)
-            subprocess.run(cmd, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+            subprocess.run(
+                cmd,
+                timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
         except Exception as e:
             self._log(s.log_adb_failed.format(e))
 
@@ -1708,16 +1915,16 @@ class EnhancedMainWindow(QMainWindow):
         # 如果在工作线程，通过信号调度到主线程执行
         result_container = {}
         event = threading.Event()
-        
+
         # 发送请求信号
         self._request_screenshot_signal.emit((result_container, event))
-        
+
         # 等待主线程完成
         # Avoid deadlock: if the UI thread is busy or the signal isn't delivered,
         # fall back to the agent thread's ADB screenshot path.
         if not event.wait(timeout=2.0):
             return None
-        
+
         return result_container.get("data")
 
     def _on_screenshot_requested(self, context):
@@ -1797,56 +2004,56 @@ class EnhancedMainWindow(QMainWindow):
 
     def _capture_screenshot_impl(self) -> Any:
         """截图实现逻辑 (必须在主线程执行)
-        
-        每次截图时同时更新投屏区域，让用户看到 AI 看到的画面
+
+        优先从 UI 缓存获取，若无则返回 None 让后台线程自行处理
         """
         try:
             from omg_agent.core.agent.device import Screenshot
-            
-            # [CRITICAL UPDATE]
-            # ONLY return the raw video frame directly from PhoneScreen widget if available.
-            # If not available (e.g. screen streaming is off), return None.
-            # This forces the AgentThread to handle the ADB fallback in its own thread,
-            # preventing the Main Thread (GUI) from freezing due to blocking ADB calls.
-            
-            # 1. Try Raw Frame (Best for non-embedded or if decoder is active)
-            if (hasattr(self.phone_screen, '_current_frame') and 
-                self.phone_screen._current_frame is not None):
-                
-                # _current_frame contains the raw image data
+            from PyQt6.QtGui import QImage, QPixmap
+
+            # 1. 尝试从 PhoneScreen 获取当前帧 (避开 UI 线程执行耗时的 ADB 命令)
+            # 注意：如果 mode="macos"，PhoneScreen 也会被 ScreenCaptureThread 更新
+            if (
+                hasattr(self.phone_screen, "_current_frame")
+                and self.phone_screen._current_frame is not None
+            ):
                 raw_frame = self.phone_screen._current_frame
-                
-                # Convert to QImage if necessary
                 qimg = None
-                from PyQt6.QtGui import QImage, QPixmap
                 if isinstance(raw_frame, QImage):
                     qimg = raw_frame
                 elif isinstance(raw_frame, QPixmap):
                     qimg = raw_frame.toImage()
                 elif isinstance(raw_frame, bytes):
                     qimg = QImage.fromData(raw_frame)
-                    
+
                 if qimg and not qimg.isNull():
                     ba = QByteArray()
                     buffer = QBuffer(ba)
                     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
                     qimg.save(buffer, "PNG")
-                    base64_data = str(ba.toBase64().data(), 'utf-8')
+                    base64_data = str(ba.toBase64().data(), "utf-8")
                     return Screenshot(base64_data, qimg.width(), qimg.height())
 
-            # 2. Return None if no cached frame
-            # The AgentThread will catch this None and call take_screenshot() itself
-            # on the background thread, avoiding UI freeze.
+            # 2. 如果是 MacOS 模式，且 UI 缓存失效，可以尝试直接抓取当前窗口
+            # 但为了统一和防止卡顿，建议依然返回 None 让 AgentThread 的 executor 处理
             return None
-                
+
         except Exception as e:
             print(f"Screenshot capture error: {e}")
-            import traceback
-            traceback.print_exc()
-            
-        return None
-
+            return None
     # === 任务 ===
+
+    def _get_current_display_id(self) -> Optional[int]:
+        """Find the display ID where the GUI window is currently located."""
+        try:
+            from omg_agent.core.agent.device.macos.executor import MacOSDevice
+            # Get window center in global logical coordinates
+            geo = self.geometry()
+            cx = geo.x() + geo.width() // 2
+            cy = geo.y() + geo.height() // 2
+            return MacOSDevice.find_display_for_point(cx, cy)
+        except Exception:
+            return None
 
     def _start_task(self) -> None:
         s = self._s
@@ -1874,7 +2081,7 @@ class EnhancedMainWindow(QMainWindow):
                 "请在【模型配置】中设置 API Key 后重试。\n\n"
                 "是否继续尝试？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No
+                QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
@@ -1887,11 +2094,28 @@ class EnhancedMainWindow(QMainWindow):
             "device_id": self.current_device,
         }
 
+        # Override protocol for macOS
+        if self.current_device == "macos" or (hasattr(self, "mode") and self.mode == "macos"):
+            config["prompt_protocol"] = "macos"
+            config["auto_wake"] = False
+            config["reset_home"] = False
+            
+            # Initialize or update macOS device
+            from omg_agent.core.agent.device.macos.executor import MacOSDevice
+            display_id = self._get_current_display_id()
+            if self._macos_device is None:
+                self._macos_device = MacOSDevice(display_id=display_id)
+            elif display_id is not None:
+                self._macos_device.set_display(display_id)
+
         self.agent_thread = AgentThread(
-            task, 
-            config, 
-            screenshot_provider=self._get_screenshot_from_ui
+            task, config, screenshot_provider=self._get_screenshot_from_ui
         )
+        
+        # Inject persistent executor
+        if self.current_device == "macos" or (hasattr(self, "mode") and self.mode == "macos"):
+            self.agent_thread.executor = self._macos_device
+
         self.agent_thread.thinking.connect(self._on_thinking)
         self.agent_thread.action.connect(self._on_action)
         self.agent_thread.step_done.connect(self._on_step)
@@ -1951,7 +2175,7 @@ class EnhancedMainWindow(QMainWindow):
 
     def _on_action(self, text: str) -> None:
         s = self._s
-        
+
         # Try to parse action JSON to extract details for better display
         action_data = {}
         try:
@@ -1963,14 +2187,14 @@ class EnhancedMainWindow(QMainWindow):
         explanation = action_data.get("explanation", "")
         params = action_data.get("params", {})
         msg = params.get("return", "")
-        
+
         # Build nice HTML display
         content_html = f"<b>Action:</b> {action_type}<br>"
         if explanation:
             content_html += f"<b>Reply:</b> {explanation}<br>"
         if msg:
             content_html += f"<b>Message:</b> {msg}<br>"
-            
+
         # raw params for technical details
         param_str = json.dumps(params, ensure_ascii=False)
         content_html += f"<div style='color:#666; font-size:10px; margin-top:4px'>{param_str}</div>"
@@ -1983,7 +2207,7 @@ class EnhancedMainWindow(QMainWindow):
         </div>
         """
         self.thinking_view.append(html)
-        
+
         # Log to log view
         log_msg = f"[Action] {action_type}"
         if explanation:
@@ -2000,7 +2224,7 @@ class EnhancedMainWindow(QMainWindow):
         self._reset_task_ui()
         self.status_indicator.set_status("connected", s.status_task_done)
         self._log(s.log_done.format(msg))
-        
+
         # Also show finished message in thinking view
         html = f"""
         <div style="background:#21262d; border:1px solid #30363d; border-radius:6px;
@@ -2022,7 +2246,7 @@ class EnhancedMainWindow(QMainWindow):
         self._reset_task_ui()
         self.status_indicator.set_status("error", s.status_task_error)
         self._log(s.log_error.format(error))
-        
+
         # Show error in thinking view
         html = f"""
         <div style="background:#3e1515; border-left:2px solid #f85149;
@@ -2064,17 +2288,17 @@ class EnhancedMainWindow(QMainWindow):
             self.history_view.clear()
 
     # === 历史管理 ===
-    
+
     def _refresh_history_list(self) -> None:
         """刷新历史任务列表"""
         history_mgr = get_history_manager()
         tasks = history_mgr.list_tasks(limit=50)
-        
+
         self.history_list.blockSignals(True)
         self.history_list.clear()
-        
+
         self._history_tasks = tasks  # 保存引用
-        
+
         if not tasks:
             self.history_list.addItem("暂无历史记录")
             self.history_view.clear()
@@ -2086,22 +2310,22 @@ class EnhancedMainWindow(QMainWindow):
                     "aborted": "⏹️",
                     "running": "🔄",
                 }.get(task.status, "❓")
-                
+
                 display_text = f"{status_icon} [{task.get_display_time()}] {task.task_name[:30]}"
                 self.history_list.addItem(display_text)
-        
+
         self.history_list.blockSignals(False)
-        
+
         # 自动选中第一个
         if tasks:
             self._show_task_detail(tasks[0])
-    
+
     def _on_history_select(self, index: int) -> None:
         """选择历史任务"""
-        if hasattr(self, '_history_tasks') and 0 <= index < len(self._history_tasks):
+        if hasattr(self, "_history_tasks") and 0 <= index < len(self._history_tasks):
             task = self._history_tasks[index]
             self._show_task_detail(task)
-    
+
     def _show_task_detail(self, task: TaskRecord) -> None:
         """显示任务详情"""
         status_text = {
@@ -2110,7 +2334,7 @@ class EnhancedMainWindow(QMainWindow):
             "aborted": "⏹️ 已中止",
             "running": "🔄 进行中",
         }.get(task.status, task.status)
-        
+
         html = f"""
         <div style="margin-bottom:12px;">
             <div style="font-size:14px; font-weight:bold; color:#58a6ff; margin-bottom:8px;">
@@ -2124,7 +2348,7 @@ class EnhancedMainWindow(QMainWindow):
             </div>
         </div>
         """
-        
+
         if task.result_summary:
             html += f"""
             <div style="background:#1c2128; border-left:3px solid #3fb950; padding:8px; margin:8px 0;">
@@ -2132,9 +2356,9 @@ class EnhancedMainWindow(QMainWindow):
                 <div style="color:#c9d1d9; font-size:12px;">{task.result_summary}</div>
             </div>
             """
-        
+
         html += "<div style='margin-top:12px; color:#58a6ff; font-size:12px; font-weight:bold;'>执行步骤:</div>"
-        
+
         if task.steps:
             for step in task.steps:
                 step_num = step.get("step_num", 0)
@@ -2142,62 +2366,66 @@ class EnhancedMainWindow(QMainWindow):
                 thinking = step.get("thinking", "")[:200]
                 result = step.get("result", "")
                 success = step.get("success", True)
-                
+
                 icon = "✓" if success else "✗"
                 color = "#3fb950" if success else "#f85149"
-                
+
                 html += f"""
                 <div style="background:#21262d; border-radius:4px; padding:8px; margin:4px 0;">
                     <div style="color:{color}; font-size:11px; font-weight:bold;">
                         {icon} 步骤 {step_num}: {action_type}
                     </div>
                 """
-                
+
                 if thinking:
                     html += f"""
                     <div style="color:#8b949e; font-size:10px; margin-top:4px;">
                         💭 {thinking}...
                     </div>
                     """
-                
+
                 if result:
                     html += f"""
                     <div style="color:#c9d1d9; font-size:10px; margin-top:2px;">
                         📝 {result}
                     </div>
                     """
-                
+
                 html += "</div>"
         else:
             html += "<div style='color:#8b949e; font-size:11px;'>无步骤记录</div>"
-        
+
         self.history_view.setHtml(html)
-    
+
     def _delete_current_history(self) -> None:
         """删除当前选中的历史记录"""
         index = self.history_list.currentIndex()
-        if not hasattr(self, '_history_tasks') or index < 0 or index >= len(self._history_tasks):
+        if not hasattr(self, "_history_tasks") or index < 0 or index >= len(self._history_tasks):
             return
-        
+
         task = self._history_tasks[index]
-        
+
         reply = QMessageBox.question(
-            self, "确认删除", f"确定要删除任务 '{task.task_name}' 的历史记录吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            self,
+            "确认删除",
+            f"确定要删除任务 '{task.task_name}' 的历史记录吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        
+
         if reply == QMessageBox.StandardButton.Yes:
             history_mgr = get_history_manager()
             history_mgr.delete_task(task.task_id)
             self._refresh_history_list()
-    
+
     def _clear_all_history(self) -> None:
         """清空所有历史记录"""
         reply = QMessageBox.question(
-            self, "确认清空", "确定要清空所有历史记录吗？此操作不可恢复！",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            self,
+            "确认清空",
+            "确定要清空所有历史记录吗？此操作不可恢复！",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        
+
         if reply == QMessageBox.StandardButton.Yes:
             history_mgr = get_history_manager()
             count = history_mgr.clear_all()
@@ -2232,13 +2460,13 @@ class EnhancedMainWindow(QMainWindow):
     def _update_ui_language(self) -> None:
         """更新所有 UI 元素的语言"""
         s = self._s
-        
+
         # 更新投屏控制区
         self.screen_group.setTitle(s.screen_control)
         self.btn_refresh.setText(s.refresh)
         self.btn_start_screen.setText(s.start_screen)
         self.btn_stop_screen.setText(s.stop)
-        
+
         # 更新 AI 任务区
         self.task_group.setTitle(s.ai_task)
         self.task_input.setPlaceholderText(s.input_task)
@@ -2250,10 +2478,10 @@ class EnhancedMainWindow(QMainWindow):
         self.output_tabs.setTabText(0, s.logs)
         self.output_tabs.setTabText(1, s.thinking)
         self.output_tabs.setTabText(2, s.history)
-        
+
         # 更新状态栏
         self.statusbar.showMessage(s.ready)
-        
+
         # 更新手机屏幕占位符（如果没有画面）
         if not self.phone_screen._current_pixmap:
             self.phone_screen.setText(s.await_screen)
@@ -2262,9 +2490,7 @@ class EnhancedMainWindow(QMainWindow):
         s = self._s
         # 传递已保存的配置档案
         dialog = ModelConfigDialog(
-            self.model_config,
-            self,
-            saved_profiles=self._config.model_profiles
+            self.model_config, self, saved_profiles=self._config.model_profiles
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.model_config = dialog.get_config()
@@ -2279,27 +2505,32 @@ class EnhancedMainWindow(QMainWindow):
     def _show_about(self) -> None:
         s = I18n.get_strings()
         QMessageBox.about(self, s.about, s.about_text)
-    
+
     def _show_modern_ui_intro(self) -> None:
         """显示Modern UI引导提示"""
         s = I18n.get_strings()
-        
+
         # 创建自定义消息框
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle(s.modern_ui_intro_title)
         msg_box.setText(s.modern_ui_intro_message)
         msg_box.setIcon(QMessageBox.Icon.Information)
-        
+
         # 添加按钮
-        try_now_btn = msg_box.addButton("立即体验" if self._current_lang == "zh" else "Try Now", QMessageBox.ButtonRole.AcceptRole)
-        later_btn = msg_box.addButton("稍后再说" if self._current_lang == "zh" else "Later", QMessageBox.ButtonRole.RejectRole)
-        
+        try_now_btn = msg_box.addButton(
+            "立即体验" if self._current_lang == "zh" else "Try Now",
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        later_btn = msg_box.addButton(
+            "稍后再说" if self._current_lang == "zh" else "Later", QMessageBox.ButtonRole.RejectRole
+        )
+
         msg_box.exec()
-        
+
         # 标记已显示引导
         self._config.ui.modern_ui_intro_shown = True
         self._save_config()
-        
+
         # 如果点击"立即体验"，切换到Modern UI
         if msg_box.clickedButton() == try_now_btn:
             self.switch_to_modern.emit()
@@ -2307,10 +2538,6 @@ class EnhancedMainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         """窗口大小改变事件"""
         super().resizeEvent(event)
-        
-
-
-
 
     def closeEvent(self, event) -> None:
         if self.capture_thread:
@@ -2330,42 +2557,42 @@ class WindowManager:
         # 保存窗口状态
         self._saved_geometry = None  # 保存窗口的位置和大小
         self._saved_fullscreen = False  # 保存全屏状态
-        
+
     def _save_window_state(self, window):
         """保存当前窗口状态"""
         if window:
             self._saved_geometry = window.geometry()
             self._saved_fullscreen = window.isFullScreen()
-            
+
     def _restore_window_state(self, window):
         """恢复窗口状态到新窗口"""
         if window and self._saved_geometry:
             # 先恢复几何信息（位置和大小）
             window.setGeometry(self._saved_geometry)
-            
+
             # 然后处理全屏状态
             if self._saved_fullscreen:
                 window.showFullScreen()
             else:
                 window.showNormal()
-        
+
     def show_classic(self):
         # 保存当前窗口状态
         if self.modern_window and self.modern_window.isVisible():
             self._save_window_state(self.modern_window)
             self.modern_window.hide()
-        
+
         if not self.classic_window:
             self.classic_window = EnhancedMainWindow()
             self.classic_window.switch_to_modern.connect(self.show_modern)
-            
+
         if self.splash:
             self.splash.close()
             self.splash = None
-        
+
         # 恢复窗口状态
         self._restore_window_state(self.classic_window)
-        
+
         # 显示窗口（如果是全屏，_restore_window_state已经处理）
         if not self._saved_fullscreen:
             self.classic_window.show()
@@ -2375,14 +2602,16 @@ class WindowManager:
         if self.classic_window and self.classic_window.isVisible():
             self._save_window_state(self.classic_window)
             self.classic_window.hide()
-            
+
         if not self.modern_window:
             try:
                 from omg_agent.gui.modern_window import ModernMainWindow
+
                 self.modern_window = ModernMainWindow()
                 self.modern_window.switch_to_classic.connect(self.show_classic)
             except Exception as e:
                 import traceback
+
                 traceback.print_exc()
                 # Ensure we don't crash if QMessageBox is not available or main loop issue
                 try:
@@ -2393,10 +2622,11 @@ class WindowManager:
 
         # 恢复窗口状态
         self._restore_window_state(self.modern_window)
-        
+
         # 显示窗口（如果是全屏，_restore_window_state已经处理）
         if not self._saved_fullscreen:
             self.modern_window.show()
+
 
 def run_app() -> None:
     """运行应用程序"""
@@ -2404,6 +2634,7 @@ def run_app() -> None:
     if sys.platform == "win32":
         try:
             import ctypes
+
             myappid = "safphere.omgagent.gui.2.0"
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
         except:
@@ -2438,7 +2669,7 @@ def run_app() -> None:
         splash.show()
         app.processEvents()
 
-        QTimer.singleShot(1500, manager.show_classic) # Default to Classic
+        QTimer.singleShot(1500, manager.show_classic)  # Default to Classic
     else:
         manager.show_classic()
 

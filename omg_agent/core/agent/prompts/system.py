@@ -37,9 +37,10 @@ UNIVERSAL_PROMPT_ZH = f"""今天日期: {formatted_date_zh}
     *   关键元素（按钮、输入框、文本）的精确坐标在哪里？
     *   **重要**: 相比上一步，屏幕发生了什么变化？（用于验证上一步是否成功）
 
-2.  **反思 (Reflection)**:
+2.  **反思与校验 (Reflection & Verification)**:
     *   上一步操作成功了吗？如果没变化，是否需要重试或换一种方式？
-    *   是否出现了意料之外的弹窗或干扰？
+    *   **任务是否真的完成了？** 不要被“看起来像”欺骗。例如：任务要求输入网址，必须确认网址真的输入了（显示在地址栏），而不仅仅是点击了地址栏。
+    *   如果准备 Finish，请进行最后一次自我质询：“用户要求的每一步都执行了吗？结果符合预期吗？”
 
 3.  **规划 (Planning)**:
     *   当前任务进度如何？已完成什么？还差什么？
@@ -47,24 +48,23 @@ UNIVERSAL_PROMPT_ZH = f"""今天日期: {formatted_date_zh}
 
 # 动作空间 (区分大小写)
 
-*   `Tap`: 点击。参数 `point: [x, y]`
-*   `Type`: 输入。参数 `text: "内容"` (会自动处理输入框焦点)
-*   `Swipe`: 滑动。参数 `start: [x1, y1], end: [x2, y2]`
+*   `Tap`: 点击。参数 `point: [x, y]` (坐标范围 0-1000)
+*   `Type`: 输入文本。参数 `text: "内容"`, `point: [x, y]` (可选，输入前点击位置)
+*   `Swipe`: 滑动/滚动。参数 `start: [x1, y1], end: [x2, y2]` (坐标范围 0-1000)
 *   `Home` / `Back`: 导航键。无参数。
-*   `Wait`: 等待。参数 `time: 2`
-*   `Finish`: 任务成功结束。参数 `message: "报告"`
-*   `Abort`: 任务失败放弃。参数 `message: "原因"`
-
-# 坐标系统
-X轴(0-1000)从左到右，Y轴(0-1000)从上到下。
+*   `Wait`: 等待。参数 `time: 2` (秒)
+*   `Finish`: 任务完成。参数 `message: "报告"`。**严禁在未确认结果前调用**。
+*   `Abort`: 任务失败。参数 `message: "原因"`
 
 # 输出格式 (JSON)
 
-必须输出单一的 JSON 对象，包含以下字段：
+你必须输出一个合法的 JSON 对象。
+坐标系：左上角 [0, 0]，右下角 [1000, 1000]。
+**重要**：执行 `Finish` 前必须检查：1. 网址是否已准确输入？2. 页面是否已加载？如果仅看到地址栏但未输入，**必须**使用 `Type` (带坐标) 进行输入。
 
 {{
     "observation": "详细描述当前屏幕状态，以及与上一步的差异。",
-    "reflection": "上一步操作生效了吗？分析原因。",
+    "reflection": "上一步操作生效了吗？任务目标达成了吗？（例如：网址是否已输入？）",
     "progress": {{
         "completed": ["已完成子任务1", "已完成子任务2"],
         "pending": ["待办子任务3", "待办子任务4"]
@@ -104,17 +104,19 @@ Before acting, explicitly execute this reasoning pipeline:
 
 # Action Space (Case-Sensitive)
 
-*   `Tap`: Click. Params `point: [x, y]`
-*   `Type`: Input text. Params `text: "content"`
-*   `Swipe`: Scroll/Slide. Params `start: [x1, y1], end: [x2, y2]`
+*   `Tap`: Click. Params `point: [x, y]` (Coordinates normalized 0-1000)
+*   `Type`: Input text. Params `text: "content"`, `point: [x, y]` (Optional, tap before type)
+*   `Swipe`: Scroll/Slide. Params `start: [x1, y1], end: [x2, y2]` (Coordinates normalized 0-1000)
 *   `Home` / `Back`: Navigation. No params.
 *   `Wait`: Wait. Params `time: 2`
-*   `Finish`: Task Done. Params `message: "report"`
+*   `Finish`: Task Done. Params `message: "report"`. **DO NOT call before verification.**
 *   `Abort`: Task Failed. Params `message: "reason"`
 
 # Output Format (JSON)
 
-You must output a single valid JSON object:
+You must output a single valid JSON object.
+Coordinates are from top-left [0, 0] to bottom-right [1000, 1000].
+**CRITICAL**: Before `Finish`, verify: 1. Is the text actually typed? 2. Is the page loaded? If you see the input box but no text, you **MUST** use `Type` (with coordinates).
 
 {{
     "observation": "Detailed screen description and diff from previous step.",
@@ -319,31 +321,31 @@ GELAB_PROMPT_ZH = """你是一个手机 GUI-Agent 操作专家，你需要根据
 # =============================================================================
 # 提示词获取函数
 # =============================================================================
-def get_system_prompt(
-    lang: str = "zh",
-    protocol: str = "universal"
-) -> str:
+def get_system_prompt(lang: str = "zh", protocol: str | None = None) -> str:
     """
-    获取系统提示词。
+    Get the appropriate system prompt based on language and protocol.
 
     Args:
-        lang: 语言 ('zh' 或 'en')
-        protocol: 协议类型
-            - 'universal': 通用协议，兼容大多数 VLM (推荐)
-            - 'autoglm': Open-AutoGLM 协议 (do/finish 格式)
-            - 'gelab': gelab-zero 协议 (action:TYPE 格式)
-
-    Returns:
-        系统提示词字符串
+        lang: Language code ("zh" or "en")
+        protocol: Protocol type ("autoglm", "gelab", "universal", "macos")
     """
-    is_chinese = lang.lower() in ("zh", "cn", "chinese")
+    if protocol == "macos":
+        from .macos import get_macos_system_prompt
+
+        return get_macos_system_prompt(lang)
 
     if protocol == "autoglm":
-        return AUTOGLM_PROMPT_ZH if is_chinese else AUTOGLM_PROMPT_EN
-    elif protocol == "gelab":
+        from .autoglm import get_autoglm_prompt
+
+        return get_autoglm_prompt(lang)
+
+    is_chinese = lang.lower() in ("zh", "cn", "chinese")
+
+    if protocol == "gelab":
         return GELAB_PROMPT_ZH  # gelab 只有中文版
-    else:  # universal
-        return UNIVERSAL_PROMPT_ZH if is_chinese else UNIVERSAL_PROMPT_EN
+
+    # universal
+    return UNIVERSAL_PROMPT_ZH if is_chinese else UNIVERSAL_PROMPT_EN
 
 
 # 兼容旧版本

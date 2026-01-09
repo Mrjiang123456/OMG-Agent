@@ -13,6 +13,7 @@ Supports multiple input methods:
 
 import time
 import base64
+import sys
 import subprocess
 from pathlib import Path
 from enum import Enum
@@ -24,15 +25,17 @@ from .space import Action, ActionType, Point, Direction
 
 class InputMethod(Enum):
     """Text input method for Android devices."""
-    YADB = "yadb"                    # GeLab-Zero style: YADB library
-    ADB_KEYBOARD = "adb_keyboard"    # AutoGLM style: ADB Keyboard with Base64
-    ADB_INPUT = "adb_input"          # Standard adb shell input text (ASCII only)
-    AUTO = "auto"                    # Auto-detect best method
+
+    YADB = "yadb"  # GeLab-Zero style: YADB library
+    ADB_KEYBOARD = "adb_keyboard"  # AutoGLM style: ADB Keyboard with Base64
+    ADB_INPUT = "adb_input"  # Standard adb shell input text (ASCII only)
+    AUTO = "auto"  # Auto-detect best method
 
 
 @dataclass
 class ActionResult:
     """Result of action execution."""
+
     success: bool
     should_finish: bool
     message: str | None = None
@@ -52,6 +55,9 @@ class DeviceExecutor(Protocol):
     def press_home(self) -> bool: ...
     def launch_app(self, app_name: str) -> bool: ...
     def get_screen_size(self) -> tuple[int, int]: ...
+    def press_key(self, key_code: str, modifiers: list[str] = None) -> bool: ...
+    def scroll(self, x: int, y: int, dx: int, dy: int) -> bool: ...
+    def right_click(self, x: int, y: int) -> bool: ...
 
 
 class ADBExecutor:
@@ -104,18 +110,19 @@ class ADBExecutor:
             self.logger(f"[CMD] {cmd}")
         try:
             import sys
+
             creationflags = 0
-            if sys.platform == 'win32':
+            if sys.platform == "win32":
                 creationflags = subprocess.CREATE_NO_WINDOW
             result = subprocess.run(
                 cmd,
                 shell=True,
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
-                errors='ignore',
+                encoding="utf-8",
+                errors="ignore",
                 timeout=timeout,
-                creationflags=creationflags
+                creationflags=creationflags,
             )
             return result.returncode == 0, result.stdout + result.stderr
         except subprocess.TimeoutExpired:
@@ -129,23 +136,38 @@ class ADBExecutor:
             self.logger(f"[CMD] {' '.join(cmd_list)}")
         try:
             import sys
+
             creationflags = 0
-            if sys.platform == 'win32':
+            if sys.platform == "win32":
                 creationflags = subprocess.CREATE_NO_WINDOW
             result = subprocess.run(
                 cmd_list,
                 capture_output=True,
                 text=True,
-                encoding='utf-8',
-                errors='ignore',
+                encoding="utf-8",
+                errors="ignore",
                 timeout=timeout,
-                creationflags=creationflags
+                creationflags=creationflags,
             )
             return result.returncode == 0, result.stdout + result.stderr
         except subprocess.TimeoutExpired:
             return False, "Command timed out"
         except Exception as e:
             return False, str(e)
+
+    def _check_devices_connected(self) -> bool:
+        """Check if any Android devices are connected."""
+        success, output = self._run_command("adb devices")
+        if not success:
+            return False
+        # Output format:
+        # List of devices attached
+        # <serial>    device
+        lines = output.strip().splitlines()
+        for line in lines:
+            if "\tdevice" in line or " device" in line:
+                return True
+        return False
 
     # ========== Basic device operations ==========
 
@@ -173,7 +195,7 @@ class ADBExecutor:
         # Use swipe with same start/end for long press (standard method)
         # Or use YADB for more reliable long press
         if self._check_yadb_available():
-            cmd = f'{self._adb_prefix} shell app_process -Djava.class.path=/data/local/tmp/yadb /data/local/tmp com.ysbing.yadb.Main -touch {x} {y} {duration_ms}'
+            cmd = f"{self._adb_prefix} shell app_process -Djava.class.path=/data/local/tmp/yadb /data/local/tmp com.ysbing.yadb.Main -touch {x} {y} {duration_ms}"
             success, _ = self._run_command(cmd)
             if self._should_sleep_after_device_action():
                 time.sleep(self.DEFAULT_LONG_PRESS_DELAY)
@@ -208,6 +230,7 @@ class ADBExecutor:
 
     def launch_app(self, app_name: str) -> bool:
         from ..device.apps import find_package_name
+
         package = find_package_name(app_name, protocol=self.protocol)
         if not package:
             return False
@@ -248,6 +271,58 @@ class ADBExecutor:
         if self.logger:
             self.logger(f"[ScreenSize] Failed to detect, using default: 1080x1920")
         return 1080, 1920
+
+    def press_key(self, key_code: str, modifiers: list[str] = None) -> bool:
+        """
+        Press a key. For Android, modifiers are mostly ignored or handled differently.
+        Mapping common keys to keycodes.
+        """
+        if self.logger:
+            self.logger(f"[KEY] Pressing {key_code} (modifiers={modifiers}) - ADB mapping")
+
+        # Simple mapping
+        key_map = {
+            "enter": "66",
+            "home": "3",
+            "back": "4",
+            "menu": "82",
+            "power": "26",
+            "volume_up": "24",
+            "volume_down": "25",
+            "space": "62",
+            "delete": "67",
+        }
+
+        code = key_map.get(key_code.lower(), key_code)
+        # If it's not a number and not mapped, try text input or fail
+        if not code.isdigit():
+            return self.type_text(key_code)
+
+        cmd = f"{self._adb_prefix} shell input keyevent {code}"
+        success, _ = self._run_command(cmd)
+        return success
+
+    def scroll(self, x: int, y: int, dx: int, dy: int) -> bool:
+        """
+        Scroll. Maps to swipe on Android.
+        dy > 0 means scroll up (content moves down), so swipe DOWN.
+        dy < 0 means scroll down (content moves up), so swipe UP.
+        """
+        if self.logger:
+            self.logger(f"[SCROLL] {dx}, {dy} at {x}, {y}")
+
+        # Arbitrary multiplier for scroll distance
+        scroll_mult = 5
+        end_x = x - (dx * scroll_mult)
+        end_y = y + (dy * scroll_mult)  # Inverted for swipe vs scroll
+
+        return self.swipe(x, y, end_x, end_y, duration_ms=500)
+
+    def right_click(self, x: int, y: int) -> bool:
+        """Right click. Maps to long press on Android."""
+        if self.logger:
+            self.logger(f"[RIGHT_CLICK] Mapping to long press at {x}, {y}")
+        return self.long_press(x, y)
 
     # ========== Text input methods ==========
 
@@ -328,9 +403,14 @@ class ADBExecutor:
         # 3. Input text with Base64 encoding
         encoded = base64.b64encode(text.encode("utf-8")).decode("utf-8")
         cmd_list = self._adb_prefix_list + [
-            "shell", "am", "broadcast",
-            "-a", "ADB_INPUT_B64",
-            "--es", "msg", encoded
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "ADB_INPUT_B64",
+            "--es",
+            "msg",
+            encoded,
         ]
         success, output = self._run_command_list(cmd_list)
         time.sleep(self.TEXT_INPUT_DELAY)
@@ -369,7 +449,11 @@ class ADBExecutor:
         """
         # Get current IME
         cmd_list = self._adb_prefix_list + [
-            "shell", "settings", "get", "secure", "default_input_method"
+            "shell",
+            "settings",
+            "get",
+            "secure",
+            "default_input_method",
         ]
         success, output = self._run_command_list(cmd_list)
         current_ime = output.strip()
@@ -377,15 +461,23 @@ class ADBExecutor:
         # Switch to ADB Keyboard if not already set
         if "com.android.adbkeyboard/.AdbIME" not in current_ime:
             cmd_list = self._adb_prefix_list + [
-                "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"
+                "shell",
+                "ime",
+                "set",
+                "com.android.adbkeyboard/.AdbIME",
             ]
             self._run_command_list(cmd_list)
 
             # Warm up the keyboard with empty input
             warmup_cmd = self._adb_prefix_list + [
-                "shell", "am", "broadcast",
-                "-a", "ADB_INPUT_B64",
-                "--es", "msg", ""
+                "shell",
+                "am",
+                "broadcast",
+                "-a",
+                "ADB_INPUT_B64",
+                "--es",
+                "msg",
+                "",
             ]
             self._run_command_list(warmup_cmd)
 
@@ -393,10 +485,7 @@ class ADBExecutor:
 
     def _clear_text_adb_keyboard(self) -> bool:
         """Clear text in the currently focused input field using ADB Keyboard."""
-        cmd_list = self._adb_prefix_list + [
-            "shell", "am", "broadcast",
-            "-a", "ADB_CLEAR_TEXT"
-        ]
+        cmd_list = self._adb_prefix_list + ["shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT"]
         success, _ = self._run_command_list(cmd_list)
         return success
 
@@ -415,9 +504,12 @@ class ADBExecutor:
         Preprocess text for YADB input.
         - Replace newlines and tabs with spaces
         - Escape spaces with backslash
+        - Escape double quotes and backslashes for shell
         """
         text = text.replace("\n", " ").replace("\t", " ").replace("\r", " ")
-        text = text.replace(" ", "\\ ")
+        text = text.replace("\\", "\\\\")  # Escape backslashes first
+        text = text.replace('"', '\\"')  # Escape double quotes
+        text = text.replace(" ", "\\ ")  # Escape spaces (YADB specific)
         return text
 
     def _check_yadb_available(self) -> bool:
@@ -553,7 +645,9 @@ class MCPExecutor:
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 500) -> bool:
         try:
-            self._call_mcp("phone_swipe", start_x=x1, start_y=y1, end_x=x2, end_y=y2, duration_ms=duration_ms)
+            self._call_mcp(
+                "phone_swipe", start_x=x1, start_y=y1, end_x=x2, end_y=y2, duration_ms=duration_ms
+            )
             return True
         except Exception:
             return False
@@ -652,6 +746,50 @@ class ActionHandler:
         # Create executor with appropriate input method
         if executor:
             self.executor = executor
+        elif device_id == "macos":
+            try:
+                from ..device.macos.executor import MacOSDevice
+
+                self.executor = MacOSDevice()
+                if self.logger:
+                    self.logger("[ActionHandler] Using MacOSDevice")
+            except Exception as e:
+                if self.logger:
+                    self.logger(f"[ActionHandler] Failed to initialize MacOSDevice: {e}")
+                self.executor = ADBExecutor(
+                    device_id=None,
+                    logger=logger,
+                    input_method=input_method,
+                    protocol=self.protocol,
+                )
+        elif device_id is None and sys.platform == "darwin":
+            # Auto-detect: if on macOS and no Android devices, try MacOSDevice
+            temp_adb = ADBExecutor(logger=logger)
+            if temp_adb._check_devices_connected():
+                self.executor = ADBExecutor(
+                    device_id=device_id,
+                    logger=logger,
+                    input_method=input_method,
+                    protocol=self.protocol,
+                )
+            else:
+                try:
+                    from ..device.macos.executor import MacOSDevice
+
+                    self.executor = MacOSDevice()
+                    if self.logger:
+                        self.logger(
+                            "[ActionHandler] Auto-detected macOS environment (no Android devices), using MacOSDevice"
+                        )
+                except Exception as e:
+                    if self.logger:
+                        self.logger(f"[ActionHandler] Failed to auto-init MacOSDevice: {e}")
+                    self.executor = ADBExecutor(
+                        device_id=device_id,
+                        logger=logger,
+                        input_method=input_method,
+                        protocol=self.protocol,
+                    )
         else:
             self.executor = ADBExecutor(
                 device_id=device_id,
@@ -680,10 +818,9 @@ class ActionHandler:
 
     @property
     def screen_size(self) -> tuple[int, int]:
-        """Get screen size, caching the result."""
-        if self._screen_size is None:
-            self._screen_size = self.executor.get_screen_size()
-        return self._screen_size
+        """Get screen size. Returns the latest size from the executor."""
+        # Note: Do not cache screen size for macOS as it can change between displays.
+        return self.executor.get_screen_size()
 
     def execute(self, action: Action) -> ActionResult:
         """
@@ -701,17 +838,14 @@ class ActionHandler:
         # Control flow actions
         if action_type == ActionType.COMPLETE:
             return ActionResult(
-                success=True,
-                should_finish=True,
-                message=params.get("return", "Task completed")
+                success=True, should_finish=True, message=params.get("return", "Task completed")
             )
 
         if action_type == ActionType.ABORT:
             return ActionResult(
                 success=True,
                 should_finish=True,
-                message=params.get("value", params.get("reason", "Task aborted"))
-
+                message=params.get("value", params.get("reason", "Task aborted")),
             )
 
         if action_type == ActionType.INFO:
@@ -748,17 +882,13 @@ class ActionHandler:
             return ActionResult(
                 success=False,
                 should_finish=False,
-                message=f"Unknown action type: {action_type.value}"
+                message=f"Unknown action type: {action_type.value}",
             )
 
         try:
             return handler(action)
         except Exception as e:
-            return ActionResult(
-                success=False,
-                should_finish=False,
-                message=f"Action failed: {e}"
-            )
+            return ActionResult(success=False, should_finish=False, message=f"Action failed: {e}")
 
     def _get_handler(self, action_type: ActionType) -> Callable[[Action], ActionResult] | None:
         """Get handler method for action type."""
@@ -773,23 +903,35 @@ class ActionHandler:
             ActionType.LAUNCH: self._handle_launch,
             ActionType.WAIT: self._handle_wait,
             ActionType.NOTE: self._handle_note,
+            ActionType.KEY_PRESS: self._handle_key_press,
+            ActionType.SCROLL: self._handle_scroll,
+            ActionType.RIGHT_CLICK: self._handle_right_click,
         }
         return handlers.get(action_type)
 
     def _to_absolute(self, point: list[int] | tuple[int, int]) -> tuple[int, int]:
-        """Convert normalized coordinates to absolute pixels.
+        """Convert normalized coordinates to absolute pixels (or logical points).
 
         Supports both 0-1000 (gelab-zero) and 0-999 (AutoGLM) coordinate systems.
+        If coordinate_max is None, coordinates are treated as already absolute.
+        For macOS, 'absolute' means Logical Points.
         """
+        if self.coordinate_max is None:
+            return (int(point[0]), int(point[1]))
+
         width, height = self.screen_size
-        # Open-AutoGLM converts coordinates using a fixed 1000 denominator
-        # (`int(x / 1000 * width)`), even though the prompt says 0-999.
-        # Gelab-Zero also uses 0-1000 normalization.
-        denom = 1000 if self.coordinate_max in (999, 1000) else self.coordinate_max
-        return (
-            int(point[0] * width / denom),
-            int(point[1] * height / denom)
-        )
+        
+        # Protocol alignment: 
+        # - Open-AutoGLM: prompt says 0-999, but implementation often uses 1000 as denominator.
+        # - Gelab-Zero: uses 0-1000.
+        # We use the configured coordinate_max.
+        denom = self.coordinate_max
+
+        # Convert normalized [0, denom] to [0, width/height]
+        abs_x = int(round(point[0] * width / denom))
+        abs_y = int(round(point[1] * height / denom))
+        
+        return (abs_x, abs_y)
 
     def _handle_click(self, action: Action) -> ActionResult:
         point = action.params.get("point")
@@ -914,11 +1056,11 @@ class ActionHandler:
         Supports both GeLab and AutoGLM style parameters:
         - GeLab: value, point, keyboard_exists (or is_keyboard)
         - AutoGLM: text (mapped to value)
+        - Universal: text, point (optional)
 
         Logic:
-        1. If keyboard_exists is False and point is provided, tap the input field first
-        2. If keyboard_exists is True (or not specified), assume keyboard is already open
-        3. Use the configured input method (YADB/ADB_KEYBOARD/AUTO)
+        1. If point is provided, tap the input field first (always safe for robustness)
+        2. Use the configured input method (YADB/ADB_KEYBOARD/AUTO)
         """
         # Get text value (support both 'value' and 'text' keys)
         text = action.params.get("value", action.params.get("text", ""))
@@ -926,25 +1068,19 @@ class ActionHandler:
         if not text:
             return ActionResult(True, False, "Empty text, nothing to type")
 
-        # Check keyboard_exists parameter (GeLab style)
-        # Default to True (assume keyboard is open)
-        keyboard_exists = action.params.get(
-            "keyboard_exists",
-            action.params.get("is_keyboard", True)
-        )
-
-        # Handle string values for keyboard_exists
-        if isinstance(keyboard_exists, str):
-            keyboard_exists = keyboard_exists.lower() in ("true", "1", "yes")
-
-        # If keyboard doesn't exist and we have a point, tap the input field first
-        if not keyboard_exists and "point" in action.params:
+        # Robustness: If point is provided, tap it first to ensure focus
+        # This overrides the "keyboard_exists" logic to be safer
+        if "point" in action.params:
             point = action.params["point"]
             x, y = self._to_absolute(point)
             if self.logger:
-                self.logger(f"[TYPE] Keyboard not exists, tapping input field at ({x}, {y})")
+                self.logger(f"[TYPE] Tapping input field at ({x}, {y}) to ensure focus")
             self.executor.tap(x, y)
-            time.sleep(1.0)  # Wait for keyboard to appear
+            time.sleep(1.0)  # Wait for keyboard/focus
+        
+        # Execute text input
+        success = self.executor.type_text(text)
+        return ActionResult(success, False)
 
         # Perform text input
         if self.logger:
@@ -993,6 +1129,43 @@ class ActionHandler:
     def _handle_note(self, action: Action) -> ActionResult:
         # Note action is for internal recording, no device action needed
         return ActionResult(True, False)
+
+    def _handle_key_press(self, action: Action) -> ActionResult:
+        key_code = action.params.get("key_code")
+        modifiers = action.params.get("modifiers", [])
+        if not key_code:
+            return ActionResult(False, False, "Missing key_code")
+
+        success = self.executor.press_key(key_code, modifiers)
+        return ActionResult(success, False)
+
+    def _handle_scroll(self, action: Action) -> ActionResult:
+        try:
+            dx = int(action.params.get("dx", 0))
+            dy = int(action.params.get("dy", 0))
+        except (ValueError, TypeError):
+            dx, dy = 0, 0
+
+        point = action.params.get("point", action.params.get("element"))
+
+        if point:
+            x, y = self._to_absolute(point)
+        else:
+            # Default to center of screen
+            w, h = self.screen_size
+            x, y = w // 2, h // 2
+
+        success = self.executor.scroll(x, y, dx, dy)
+        return ActionResult(success, False)
+
+    def _handle_right_click(self, action: Action) -> ActionResult:
+        point = action.params.get("point", action.params.get("element"))
+        if not point:
+            return ActionResult(False, False, "Missing point")
+
+        x, y = self._to_absolute(point)
+        success = self.executor.right_click(x, y)
+        return ActionResult(success, False)
 
     @staticmethod
     def _default_confirmation(message: str) -> bool:

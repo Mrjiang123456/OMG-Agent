@@ -18,18 +18,22 @@ from enum import Enum
 
 class Protocol(str, Enum):
     """协议类型"""
+
     AUTOGLM = "autoglm"  # Open-AutoGLM 官方协议
-    GELAB = "gelab"      # gelab-zero 官方协议
+    GELAB = "gelab"  # gelab-zero 官方协议
     UNIVERSAL = "universal"  # 通用优化协议
+    MACOS = "macos"  # MacOS 桌面协议
 
 
 @dataclass
 class ImageConfig:
     """图像预处理配置"""
+
     is_resize: bool = True
     target_size: tuple[int, int] = (728, 728)
     format: str = "jpeg"  # "png" or "jpeg"
     quality: int = 85
+    keep_aspect_ratio: bool = False
 
 
 @dataclass
@@ -65,17 +69,14 @@ GELAB_ZERO_CONFIG = ProtocolConfig(
     protocol=Protocol.GELAB,
     coordinate_max=1000,
     image_config=ImageConfig(
-        is_resize=True,
-        target_size=(728, 728),  # 官方默认
-        format="jpeg",
-        quality=85
+        is_resize=True, target_size=(728, 728), format="jpeg", quality=85  # 官方默认
     ),
     temperature=0.1,  # 官方默认
     top_p=0.95,
     max_tokens=4096,
     frequency_penalty=0.0,
     delay_after_action=2.0,  # 官方 delay_after_capture
-    max_steps=400
+    max_steps=400,
 )
 
 # Open-AutoGLM 官方配置
@@ -83,17 +84,14 @@ AUTOGLM_CONFIG = ProtocolConfig(
     protocol=Protocol.AUTOGLM,
     coordinate_max=999,  # AutoGLM 使用 0-999
     image_config=ImageConfig(
-        is_resize=False,  # AutoGLM 不 resize
-        target_size=(1080, 2400),
-        format="png",
-        quality=100
+        is_resize=False, target_size=(1080, 2400), format="png", quality=100  # AutoGLM 不 resize
     ),
     temperature=0.0,  # 官方默认
     top_p=0.85,
     max_tokens=3000,
     frequency_penalty=0.2,
     delay_after_action=1.0,
-    max_steps=100
+    max_steps=100,
 )
 
 # 通用协议配置 (优化后的默认配置)
@@ -104,14 +102,29 @@ UNIVERSAL_CONFIG = ProtocolConfig(
         is_resize=True,
         target_size=(728, 728),  # 使用 gelab-zero 的尺寸
         format="jpeg",
-        quality=85
+        quality=85,
+        keep_aspect_ratio=True,
     ),
     temperature=0.1,
     top_p=0.95,
     max_tokens=4096,
     frequency_penalty=0.0,
     delay_after_action=1.5,
-    max_steps=100
+    max_steps=100,
+)
+
+# MacOS 桌面配置
+MACOS_CONFIG = ProtocolConfig(
+    protocol=Protocol.MACOS,
+    coordinate_max=1000,  # 恢复为 0-1000 归一化，以对齐 VLM 习惯
+    image_config=ImageConfig(
+        is_resize=False, target_size=(1920, 1080), format="png", quality=100
+    ),
+    temperature=0.0,
+    top_p=0.9,
+    max_tokens=4096,
+    delay_after_action=1.5,
+    max_steps=200,
 )
 
 
@@ -127,18 +140,15 @@ MODEL_PROTOCOL_MAP: dict[str, Protocol] = {
     "autoglm-phone-9b": Protocol.AUTOGLM,
     "glm-4v": Protocol.AUTOGLM,
     "zhipuai/autoglm": Protocol.AUTOGLM,
-
     # gelab-zero 系列
     "gelab": Protocol.GELAB,
     "gelab-zero": Protocol.GELAB,
     "gelab-zero-4b": Protocol.GELAB,
     "gelab-zero-4b-preview": Protocol.GELAB,
-
     # Step 系列 (使用通用协议)
     # Step-GUI models follow GELab-Zero protocol (TAB action format + 2s delay)
     "step-gui": Protocol.GELAB,
     "step": Protocol.UNIVERSAL,
-
     # 通用 VLM (使用通用协议)
     "gpt-4o": Protocol.UNIVERSAL,
     "gpt-4-vision": Protocol.UNIVERSAL,
@@ -178,8 +188,7 @@ def detect_protocol(model_name: str) -> Protocol:
 
 
 def get_protocol_config(
-    model_name: str | None = None,
-    protocol: Protocol | str | None = None
+    model_name: str | None = None, protocol: Protocol | str | None = None
 ) -> ProtocolConfig:
     """
     获取协议配置。
@@ -214,14 +223,14 @@ def get_protocol_config(
                 is_resize=AUTOGLM_CONFIG.image_config.is_resize,
                 target_size=AUTOGLM_CONFIG.image_config.target_size,
                 format=AUTOGLM_CONFIG.image_config.format,
-                quality=AUTOGLM_CONFIG.image_config.quality
+                quality=AUTOGLM_CONFIG.image_config.quality,
             ),
             temperature=AUTOGLM_CONFIG.temperature,
             top_p=AUTOGLM_CONFIG.top_p,
             max_tokens=AUTOGLM_CONFIG.max_tokens,
             frequency_penalty=AUTOGLM_CONFIG.frequency_penalty,
             delay_after_action=AUTOGLM_CONFIG.delay_after_action,
-            max_steps=AUTOGLM_CONFIG.max_steps
+            max_steps=AUTOGLM_CONFIG.max_steps,
         )
     elif protocol == Protocol.GELAB:
         return ProtocolConfig(
@@ -231,14 +240,31 @@ def get_protocol_config(
                 is_resize=GELAB_ZERO_CONFIG.image_config.is_resize,
                 target_size=GELAB_ZERO_CONFIG.image_config.target_size,
                 format=GELAB_ZERO_CONFIG.image_config.format,
-                quality=GELAB_ZERO_CONFIG.image_config.quality
+                quality=GELAB_ZERO_CONFIG.image_config.quality,
             ),
             temperature=GELAB_ZERO_CONFIG.temperature,
             top_p=GELAB_ZERO_CONFIG.top_p,
             max_tokens=GELAB_ZERO_CONFIG.max_tokens,
             frequency_penalty=GELAB_ZERO_CONFIG.frequency_penalty,
             delay_after_action=GELAB_ZERO_CONFIG.delay_after_action,
-            max_steps=GELAB_ZERO_CONFIG.max_steps
+            max_steps=GELAB_ZERO_CONFIG.max_steps,
+        )
+    elif protocol == Protocol.MACOS:
+        return ProtocolConfig(
+            protocol=MACOS_CONFIG.protocol,
+            coordinate_max=MACOS_CONFIG.coordinate_max,
+            image_config=ImageConfig(
+                is_resize=MACOS_CONFIG.image_config.is_resize,
+                target_size=MACOS_CONFIG.image_config.target_size,
+                format=MACOS_CONFIG.image_config.format,
+                quality=MACOS_CONFIG.image_config.quality,
+            ),
+            temperature=MACOS_CONFIG.temperature,
+            top_p=MACOS_CONFIG.top_p,
+            max_tokens=MACOS_CONFIG.max_tokens,
+            frequency_penalty=MACOS_CONFIG.frequency_penalty,
+            delay_after_action=MACOS_CONFIG.delay_after_action,
+            max_steps=MACOS_CONFIG.max_steps,
         )
     else:
         return ProtocolConfig(
@@ -248,20 +274,21 @@ def get_protocol_config(
                 is_resize=UNIVERSAL_CONFIG.image_config.is_resize,
                 target_size=UNIVERSAL_CONFIG.image_config.target_size,
                 format=UNIVERSAL_CONFIG.image_config.format,
-                quality=UNIVERSAL_CONFIG.image_config.quality
+                quality=UNIVERSAL_CONFIG.image_config.quality,
             ),
             temperature=UNIVERSAL_CONFIG.temperature,
             top_p=UNIVERSAL_CONFIG.top_p,
             max_tokens=UNIVERSAL_CONFIG.max_tokens,
             frequency_penalty=UNIVERSAL_CONFIG.frequency_penalty,
             delay_after_action=UNIVERSAL_CONFIG.delay_after_action,
-            max_steps=UNIVERSAL_CONFIG.max_steps
+            max_steps=UNIVERSAL_CONFIG.max_steps,
         )
 
 
 # =============================================================================
 # 协议适配器
 # =============================================================================
+
 
 class ProtocolAdapter:
     """
@@ -286,6 +313,7 @@ class ProtocolAdapter:
     def get_system_prompt(self, lang: str = "zh") -> str:
         """获取对应协议的系统提示词"""
         from .prompts.system import get_system_prompt
+
         return get_system_prompt(lang, self.config.protocol.value)
 
     def preprocess_image(self, screenshot: Any) -> Any:
@@ -308,17 +336,12 @@ class ProtocolAdapter:
             target_size=self.config.image_config.target_size,
             format=self.config.image_config.format,
             quality=self.config.image_config.quality,
-            keep_aspect_ratio=False
+            keep_aspect_ratio=False,
         )
 
         return screenshot.preprocess(preprocess_config)
 
-    def normalize_coordinates(
-        self,
-        x: int,
-        y: int,
-        from_max: int = 1000
-    ) -> tuple[int, int]:
+    def normalize_coordinates(self, x: int, y: int, from_max: int = 1000) -> tuple[int, int]:
         """
         归一化坐标到协议的坐标系。
 
@@ -337,11 +360,7 @@ class ProtocolAdapter:
         return int(x * scale), int(y * scale)
 
     def denormalize_coordinates(
-        self,
-        x: int,
-        y: int,
-        screen_width: int,
-        screen_height: int
+        self, x: int, y: int, screen_width: int, screen_height: int
     ) -> tuple[int, int]:
         """
         将协议坐标转换为实际像素坐标。
@@ -374,6 +393,7 @@ class ProtocolAdapter:
         根据协议类型选择不同的解析方式。
         """
         from .actions.parser import ActionParser
+
         action = ActionParser.parse(response)
         if action is None:
             raise ValueError("Failed to parse action from response")
@@ -404,6 +424,7 @@ class ProtocolAdapter:
 # =============================================================================
 # 便捷函数
 # =============================================================================
+
 
 def auto_adapt(model_name: str) -> tuple[ProtocolConfig, ProtocolAdapter]:
     """

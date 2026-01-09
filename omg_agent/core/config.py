@@ -43,14 +43,29 @@ class ImagePreprocessConfig:
 
 
 @dataclass
+class AgentConfig:
+    """Agent 配置 - 继承自 PhoneAgent 中的定义，这里作为持久化存储的结构"""
+    # ... (保持兼容性，但主要逻辑在 PhoneAgent.AgentConfig)
+    # 实际上我们这里主要用 ModelProfile 来管理模型配置，AgentConfig 是运行时的。
+    pass
+
+@dataclass
 class ModelProfile:
     """模型配置档案 - 包含完整的默认参数"""
 
     # 基本信息
     name: str = "自定义"
+    
+    # --- Planning Model (主要决策模型) ---
     base_url: str = "http://localhost:8000/v1"
     api_key: str = "EMPTY"
     model_name: str = "autoglm-phone-9b"
+    
+    # --- Vision/Locator Model (可选，辅助定位模型) ---
+    # 如果未设置，则默认使用 Planning Model
+    vision_base_url: str | None = None
+    vision_api_key: str | None = None
+    vision_model_name: str | None = None
 
     # Agent 类型 (决定提示词和解析方式)
     agent_type: AgentType = "universal"

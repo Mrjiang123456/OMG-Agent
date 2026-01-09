@@ -53,8 +53,8 @@ class ContextBuilder:
         # But Gelab builder needs it in build_messages (sometimes)
         builder = self.adapter.get_context_builder(task=task, system_prompt=system_prompt)
 
-        if self.config.protocol == "autoglm":
-            # AutoGLM: Adapter returns AutoGLMContextBuilder
+        if self.config.protocol in ["autoglm", "macos"]:
+            # AutoGLM & MacOS: Adapter returns AutoGLMContextBuilder
             # We need to adapt the arguments to build_step_messages OR build_initial_messages
             
             # Map history entries
@@ -166,6 +166,7 @@ class ContextBuilder:
                             "observation": params.get("observation", ""),
                             "reflection": params.get("reflection", ""),
                             "progress": params.get("progress", {}),
+                            "screenshot_b64": entry.screenshot_base64,
                         }
                     )
 

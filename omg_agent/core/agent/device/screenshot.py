@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 # ========== Screenshot Configuration ==========
 
+
 @dataclass
 class ScreenshotConfig:
     """Screenshot capture configuration."""
@@ -57,7 +58,7 @@ GELAB_SCREENSHOT_CONFIG = ScreenshotConfig(
     delay_after_action=2.0,  # GeLab official delay_after_capture
     timeout=10,
     max_retries=3,
-    preferred_method="file"  # GeLab uses file-based
+    preferred_method="file",  # GeLab uses file-based
 )
 
 AUTOGLM_SCREENSHOT_CONFIG = ScreenshotConfig(
@@ -65,7 +66,7 @@ AUTOGLM_SCREENSHOT_CONFIG = ScreenshotConfig(
     delay_after_action=1.0,
     timeout=10,
     max_retries=3,
-    preferred_method="file"  # AutoGLM uses file-based
+    preferred_method="file",  # AutoGLM uses file-based
 )
 
 UNIVERSAL_SCREENSHOT_CONFIG = ScreenshotConfig(
@@ -73,7 +74,7 @@ UNIVERSAL_SCREENSHOT_CONFIG = ScreenshotConfig(
     delay_after_action=1.5,
     timeout=10,
     max_retries=3,
-    preferred_method="pipe"  # Faster for general use
+    preferred_method="pipe",  # Faster for general use
 )
 
 
@@ -96,7 +97,8 @@ class Screenshot:
         base64_data: str,
         width: int,
         height: int,
-        format: str = "png"
+        format: str = "png",
+        _pil_image: Optional["Image.Image"] = None,
     ):
         """
         Initialize Screenshot.
@@ -106,21 +108,44 @@ class Screenshot:
             width: Image width in pixels
             height: Image height in pixels
             format: Image format ('png' or 'jpeg')
+            _pil_image: Optional PIL Image object (internal use)
         """
         self.base64_data = base64_data
         self.width = width
         self.height = height
         self.format = format
+        self._pil_image = _pil_image
+
+    def to_pil(self) -> "Image.Image":
+        """Convert to PIL Image."""
+        if self._pil_image:
+            return self._pil_image
+
+        from PIL import Image
+        import io
+
+        data = base64.b64decode(self.base64_data)
+        return Image.open(io.BytesIO(data))
 
     def to_data_url(self) -> str:
         """Convert to data URL for embedding in HTML/messages."""
+        if not self.base64_data and self._pil_image:
+            import io
+
+            buffer = io.BytesIO()
+            self._pil_image.save(buffer, format=self.format.upper())
+            self.base64_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
         return f"data:image/{self.format};base64,{self.base64_data}"
 
     def save(self, path: str | Path) -> None:
         """Save screenshot to file."""
-        data = base64.b64decode(self.base64_data)
-        with open(path, "wb") as f:
-            f.write(data)
+        if self._pil_image:
+            self._pil_image.save(path)
+        else:
+            data = base64.b64decode(self.base64_data)
+            with open(path, "wb") as f:
+                f.write(data)
 
     @classmethod
     def from_file(cls, path: str | Path) -> "Screenshot":
@@ -142,7 +167,7 @@ class Screenshot:
             base64_data=base64.b64encode(data).decode("utf-8"),
             width=width,
             height=height,
-            format=fmt
+            format=fmt,
         )
 
     def resize(self, max_size: int = 1024) -> "Screenshot":
@@ -162,10 +187,14 @@ class Screenshot:
             return self
 
         # Decode image
-        data = base64.b64decode(self.base64_data)
-        img = Image.open(io.BytesIO(data))
+        if self._pil_image:
+            img = self._pil_image
+        else:
+            data = base64.b64decode(self.base64_data)
+            img = Image.open(io.BytesIO(data))
 
         # Calculate new size
+
         ratio = max_size / max(self.width, self.height)
         new_width = int(self.width * ratio)
         new_height = int(self.height * ratio)
@@ -182,7 +211,7 @@ class Screenshot:
             base64_data=base64.b64encode(new_data).decode("utf-8"),
             width=new_width,
             height=new_height,
-            format="jpeg"
+            format="jpeg",
         )
 
     def preprocess(self, config: Optional[ImagePreprocessConfig] = None) -> "Screenshot":
@@ -205,8 +234,11 @@ class Screenshot:
             return self
 
         # Decode image
-        data = base64.b64decode(self.base64_data)
-        img = Image.open(io.BytesIO(data))
+        if self._pil_image:
+            img = self._pil_image
+        else:
+            data = base64.b64decode(self.base64_data)
+            img = Image.open(io.BytesIO(data))
 
         target_w, target_h = config.target_size
 
@@ -240,7 +272,7 @@ class Screenshot:
             base64_data=base64.b64encode(new_data).decode("utf-8"),
             width=new_w,
             height=new_h,
-            format=fmt
+            format=fmt,
         )
 
 
@@ -248,7 +280,7 @@ def take_screenshot(
     device_id: str | None = None,
     timeout: int = 10,
     config: ScreenshotConfig | None = None,
-    logger: Callable[[str], None] | None = None
+    logger: Callable[[str], None] | None = None,
 ) -> Screenshot:
     """
     Take screenshot using ADB (optimized version with retry mechanism).
@@ -303,7 +335,9 @@ def take_screenshot(
                 result = _take_screenshot_file_based(device_id, config.timeout)
                 if result:
                     if logger:
-                        logger(f"[Screenshot] Captured via file transfer fallback (attempt {attempt + 1})")
+                        logger(
+                            f"[Screenshot] Captured via file transfer fallback (attempt {attempt + 1})"
+                        )
                     return result
 
         except Exception as e:
@@ -316,7 +350,9 @@ def take_screenshot(
             time.sleep(config.retry_delay)
 
     # All retries failed
-    raise RuntimeError(f"Screenshot failed after {config.max_retries} attempts. Last error: {last_error}")
+    raise RuntimeError(
+        f"Screenshot failed after {config.max_retries} attempts. Last error: {last_error}"
+    )
 
 
 def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Screenshot | None:
@@ -329,7 +365,7 @@ def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Sc
     from PIL import Image
     import io
 
-    use_base64_pipe = (sys.platform == 'win32')
+    use_base64_pipe = sys.platform == "win32"
 
     cmd = ["adb"]
     if device_id:
@@ -344,14 +380,11 @@ def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Sc
 
     try:
         creationflags = 0
-        if sys.platform == 'win32':
+        if sys.platform == "win32":
             creationflags = subprocess.CREATE_NO_WINDOW
 
         result = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=timeout,
-            creationflags=creationflags
+            cmd, capture_output=True, timeout=timeout, creationflags=creationflags
         )
 
         if result.returncode != 0 or not result.stdout:
@@ -361,7 +394,7 @@ def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Sc
             # Decode base64 output
             try:
                 # Remove newlines before decoding
-                b64_str = result.stdout.replace(b'\r', b'').replace(b'\n', b'')
+                b64_str = result.stdout.replace(b"\r", b"").replace(b"\n", b"")
                 png_data = base64.b64decode(b64_str)
             except Exception:
                 return None
@@ -369,7 +402,7 @@ def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Sc
             png_data = result.stdout
 
         # Verify PNG header
-        if not png_data.startswith(b'\x89PNG'):
+        if not png_data.startswith(b"\x89PNG"):
             return None
 
         # Get image dimensions
@@ -378,16 +411,11 @@ def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Sc
 
         # Helper: ensure we have base64 string for the Screenshot object
         if use_base64_pipe:
-            base64_data = b64_str.decode('utf-8')
+            base64_data = b64_str.decode("utf-8")
         else:
             base64_data = base64.b64encode(png_data).decode("utf-8")
 
-        return Screenshot(
-            base64_data=base64_data,
-            width=width,
-            height=height,
-            format="png"
-        )
+        return Screenshot(base64_data=base64_data, width=width, height=height, format="png")
 
     except subprocess.TimeoutExpired:
         return None
@@ -395,7 +423,9 @@ def _take_screenshot_pipe(device_id: str | None = None, timeout: int = 10) -> Sc
         return None
 
 
-def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) -> Screenshot | None:
+def _take_screenshot_file_based(
+    device_id: str | None = None, timeout: int = 5
+) -> Screenshot | None:
     """
     File-based screenshot method (more reliable on some devices).
 
@@ -409,7 +439,7 @@ def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) 
         adb_cmd.extend(["-s", device_id])
 
     creationflags = 0
-    if sys.platform == 'win32':
+    if sys.platform == "win32":
         creationflags = subprocess.CREATE_NO_WINDOW
 
     # Create temp file
@@ -418,6 +448,7 @@ def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) 
 
     # Use UUID to avoid conflicts with multiple devices
     import uuid
+
     remote_path = f"/sdcard/screenshot_{uuid.uuid4().hex[:8]}.png"
 
     try:
@@ -426,7 +457,7 @@ def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) 
             adb_cmd + ["shell", "screencap", "-p", remote_path],
             timeout=timeout,
             capture_output=True,
-            creationflags=creationflags
+            creationflags=creationflags,
         )
 
         if result.returncode != 0:
@@ -437,7 +468,7 @@ def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) 
             adb_cmd + ["pull", remote_path, temp_path],
             timeout=timeout,
             capture_output=True,
-            creationflags=creationflags
+            creationflags=creationflags,
         )
 
         if result.returncode != 0:
@@ -448,7 +479,7 @@ def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) 
             adb_cmd + ["shell", "rm", remote_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=creationflags
+            creationflags=creationflags,
         )
 
         # Verify file exists and has content
@@ -471,7 +502,6 @@ def _take_screenshot_file_based(device_id: str | None = None, timeout: int = 5) 
                 pass
 
 
-
 def get_current_app(device_id: str | None = None) -> dict[str, str]:
     """
     Get current foreground app info.
@@ -487,16 +517,16 @@ def get_current_app(device_id: str | None = None) -> dict[str, str]:
     try:
         # Use simple subprocess call without shell=True for better compatibility
         creationflags = 0
-        if sys.platform == 'win32':
+        if sys.platform == "win32":
             creationflags = subprocess.CREATE_NO_WINDOW
-            
+
         result = subprocess.run(
-            adb_cmd, 
-            capture_output=True, 
-            text=True, 
-            encoding='utf-8', 
-            errors='ignore',
-            creationflags=creationflags
+            adb_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=creationflags,
         )
         output = result.stdout
 
@@ -514,7 +544,7 @@ def get_current_app(device_id: str | None = None) -> dict[str, str]:
                             if "/" in component:
                                 package, activity = component.split("/", 1)
                                 return {"package": package, "activity": activity}
-                
+
         return {"package": "unknown", "activity": "unknown"}
 
     except Exception:
@@ -538,21 +568,22 @@ def get_screen_orientation(device_id: str | None = None) -> int:
 
     try:
         creationflags = 0
-        if sys.platform == 'win32':
+        if sys.platform == "win32":
             creationflags = subprocess.CREATE_NO_WINDOW
 
         result = subprocess.run(
-            adb_cmd, 
-            capture_output=True, 
-            text=True, 
-            encoding='utf-8', 
-            errors='ignore',
-            creationflags=creationflags
+            adb_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=creationflags,
         )
         output = result.stdout
 
         # Parse orientation in Python
         import re
+
         # Look for "orientation=0" etc.
         match = re.search(r"orientation=(\d)", output)
         if match:
@@ -573,24 +604,26 @@ def is_screen_on(device_id: str | None = None) -> bool:
 
     try:
         creationflags = 0
-        if sys.platform == 'win32':
+        if sys.platform == "win32":
             creationflags = subprocess.CREATE_NO_WINDOW
 
         result = subprocess.run(
-            adb_cmd, 
-            capture_output=True, 
-            text=True, 
-            encoding='utf-8', 
-            errors='ignore',
-            creationflags=creationflags
+            adb_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=creationflags,
         )
         # Check for multiple indicators of screen ON state
         output = result.stdout
         # mWakefulness=Awake is the most reliable indicator on modern Android
         # state=ON is used in some older versions or specific displays
-        return ("mWakefulness=Awake" in output or 
-                "state=ON" in output or 
-                "Display Power: state=ON" in output)
+        return (
+            "mWakefulness=Awake" in output
+            or "state=ON" in output
+            or "Display Power: state=ON" in output
+        )
     except Exception:
         return True  # Assume on if can't detect
 
@@ -601,23 +634,23 @@ def wake_screen(device_id: str | None = None) -> None:
     adb_cmd = ["adb"]
     if device_id:
         adb_cmd.extend(["-s", device_id])
-    
+
     creationflags = 0
-    if sys.platform == 'win32':
+    if sys.platform == "win32":
         creationflags = subprocess.CREATE_NO_WINDOW
-        
+
     # Use KEYCODE_WAKEUP (224) instead of POWER (26) to avoid toggling screen off
     subprocess.run(
         adb_cmd + ["shell", "input", "keyevent", "224"],
         capture_output=True,
-        creationflags=creationflags
+        creationflags=creationflags,
     )
-    
+
     # Swipe up to unlock (if needed) - standard behavior
     subprocess.run(
         adb_cmd + ["shell", "input", "swipe", "500", "1000", "500", "300"],
         capture_output=True,
-        creationflags=creationflags
+        creationflags=creationflags,
     )
 
 
@@ -647,7 +680,7 @@ def get_screenshot_config_for_protocol(protocol: str) -> ScreenshotConfig:
 def take_screenshot_for_protocol(
     device_id: str | None = None,
     protocol: str = "auto",
-    logger: Callable[[str], None] | None = None
+    logger: Callable[[str], None] | None = None,
 ) -> Screenshot:
     """
     Take screenshot using protocol-specific configuration.

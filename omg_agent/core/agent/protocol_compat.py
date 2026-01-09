@@ -27,6 +27,7 @@ class ProtocolType(str, Enum):
     AUTOGLM = "autoglm"      # Open-AutoGLM 官方协议
     GELAB_ZERO = "gelab"     # Gelab-Zero 官方协议
     UNIVERSAL = "universal"  # 通用优化协议
+    MACOS = "macos"          # MacOS 桌面协议
 
 
 # =============================================================================
@@ -621,6 +622,7 @@ class UniversalContextBuilder(AutoGLMContextBuilder):
         last_progress = None
         
         # 重建历史对话
+        total_entries = len(history_entries)
         for idx, entry in enumerate(history_entries):
             app_name = entry.get('app', current_app)
             screen_info_json = json.dumps({"current_app": app_name}, ensure_ascii=False)
@@ -631,10 +633,29 @@ class UniversalContextBuilder(AutoGLMContextBuilder):
             else:
                 text_content = f"** Screen Info **\n\n{screen_info_json}"
 
-            messages.append({
-                "role": "user",
-                "content": [{"type": "text", "text": text_content}]
-            })
+            # Check for screenshot (last 2 steps)
+            screenshot_b64 = entry.get("screenshot_b64")
+            # Logic: Retain results of previous two steps
+            use_image = screenshot_b64 and (idx >= total_entries - 2)
+
+            if use_image:
+                image_url = (
+                    screenshot_b64
+                    if screenshot_b64.startswith("data:image/")
+                    else f"data:image/png;base64,{screenshot_b64}"
+                )
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": text_content}
+                    ]
+                })
+            else:
+                messages.append({
+                    "role": "user",
+                    "content": [{"type": "text", "text": text_content}]
+                })
 
             # 构造 Assistant 消息 (History - JSON)
             # 我们需要保存当时的所有思考过程，以便模型"回忆"起当时的状态
@@ -899,6 +920,14 @@ class ProtocolAdapter:
             self.image_quality = 85
             self.resize_image = True
             self.target_size = (728, 728)
+        elif protocol == ProtocolType.MACOS:
+            self.coordinate_max = 1000
+            self.max_steps = 200
+            self.delay_after_action = 1.0
+            self.temperature = 0.0
+            self.image_format = "png"
+            self.image_quality = 100
+            self.resize_image = False
         else:  # UNIVERSAL
             self.coordinate_max = 1000
             self.max_steps = 100
@@ -915,6 +944,9 @@ class ProtocolAdapter:
             return get_autoglm_system_prompt(date)
         elif self.protocol == ProtocolType.GELAB_ZERO:
             return get_gelab_system_prompt(task or "")
+        elif self.protocol == ProtocolType.MACOS:
+            from .prompts.system import get_system_prompt
+            return get_system_prompt("zh", "macos")
         else:
             # Universal V2 Prompt
             from .prompts.system import get_system_prompt
@@ -922,7 +954,7 @@ class ProtocolAdapter:
 
     def get_message_formatter(self):
         """获取消息格式化器"""
-        if self.protocol == ProtocolType.AUTOGLM:
+        if self.protocol == ProtocolType.AUTOGLM or self.protocol == ProtocolType.MACOS:
             return AutoGLMMessageFormatter()
         elif self.protocol == ProtocolType.UNIVERSAL:
             try:
@@ -936,7 +968,7 @@ class ProtocolAdapter:
 
     def get_context_builder(self, task: str, **kwargs):
         """获取上下文构建器"""
-        if self.protocol == ProtocolType.AUTOGLM:
+        if self.protocol == ProtocolType.AUTOGLM or self.protocol == ProtocolType.MACOS:
             return AutoGLMContextBuilder(task, kwargs.get("system_prompt"))
         elif self.protocol == ProtocolType.UNIVERSAL:
             try:

@@ -269,17 +269,28 @@ class LoopDetector:
         Returns:
             Tuple of (is_looping, warning_message)
         """
-        if len(entries) < 3:
+        if len(entries) < 2:
             return False, ""
 
-        # 只检测严重的循环（完全相同的操作重复多次）
-        # 滑动操作不算循环，因为滑动查找是正常行为
+        last_entry = entries[-1]
+        last_action = last_entry.action
 
-        # Check: Exact same action repeated (including params) - 但排除滑动
+        # 1. 虚假完成检测 (Fake Finish Guard)
+        # 如果上一步也是 Finish，或者总步数极少且没有任何实质操作（Click/Type）就 Finish
+        if last_action.action_type == ActionType.COMPLETE:
+            # 检查是否有实质操作
+            has_substantive_action = False
+            for e in entries[:-1]:
+                if e.action.action_type in (ActionType.CLICK, ActionType.TYPE, ActionType.SWIPE):
+                    has_substantive_action = True
+                    break
+            
+            if not has_substantive_action:
+                 return True, "检测到过早的 Finish 操作。你还没有执行任何实质性的点击或输入。请先执行任务。"
+
+        # 2. 传统循环检测
         if len(entries) >= 3:
-            last_action = entries[-1].action
-
-            # 滑动是正常行为，不检测
+            # 滑动操作不算循环，因为滑动查找是正常行为
             if last_action.action_type == ActionType.SWIPE:
                 return False, ""
 

@@ -72,3 +72,8 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# IDE rules
+.trae/
+
+AGENTS.md
